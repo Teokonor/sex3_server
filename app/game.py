@@ -13,6 +13,7 @@ from .poker import (
 
 BOARD_SIZE = 5
 HP_MAX = 2
+HANDS_PUBLIC = True  # Руки открыты. Логика итоговых комбинаций от этого не зависит.
 SUITS = ("c", "d", "h", "s")
 RANK_FILE = {
     2: "2",
@@ -79,7 +80,13 @@ class Game:
         self.hands["black"].append(self.deck.pop())
         self.hands["white"].append(self.deck.pop())
 
-        self.board: list[Card | None] = [self.deck.pop() for _ in range(BOARD_SIZE * BOARD_SIZE)]
+        self.board: list[Card | None] = [None] * (BOARD_SIZE * BOARD_SIZE)
+        starting_cells = {(1, 4), (3, 4), (1, 0), (3, 0)}
+        for index in range(BOARD_SIZE * BOARD_SIZE):
+            x, y = index % BOARD_SIZE, index // BOARD_SIZE
+            if (x, y) not in starting_cells:
+                self.board[index] = self.deck.pop()
+
         self.community: list[Card | None] = [None] * 5
 
         self.pieces: dict[str, tuple[int, int]] = {
@@ -100,27 +107,16 @@ class Game:
 
     def state_for(self, side: str) -> dict:
         opponent = other_side(side)
-        result = None
-        if self.game_over and self.result is not None:
-            winner = self.result["winner"]
-            result = {
-                "winner": winner,
-                "your_name": self.result[side]["name"],
-                "your_display_name": self.result[side]["display_name"],
-                "your_cards": [card.to_dict() for card in self.result[side]["cards"]],
-                "opponent_name": self.result[opponent]["name"],
-                "opponent_display_name": self.result[opponent]["display_name"],
-                "winner_name": (
-                    self.result[winner]["display_name"]
-                    if winner in ("white", "black")
-                    else ""
-                ),
-            }
-
         return {
             "you": side,
             "opponent": opponent,
             "hand": [card.to_dict() for card in self.hands[side]],
+            "opponent_hand": (
+                [card.to_dict() for card in self.hands[opponent]]
+                if HANDS_PUBLIC
+                else None
+            ),
+            "hands_public": HANDS_PUBLIC,
             "board": [_card_payload(card) for card in self.board],
             "community": [_card_payload(card) for card in self.community],
             "pieces": {
@@ -132,7 +128,32 @@ class Game:
             "current_player": self.current_player,
             "deck_count": len(self.deck),
             "game_over": self.game_over,
-            "result": result,
+            "result": self._result_payload() if self.game_over else None,
+        }
+
+    def _result_payload(self) -> dict | None:
+        """Итоговые комбинации открыты независимо от HANDS_PUBLIC."""
+        if self.result is None:
+            return None
+
+        winner = self.result["winner"]
+        winner_name = ""
+        if winner in ("white", "black"):
+            winner_name = self.result[winner]["display_name"]
+
+        def side_payload(side: str) -> dict:
+            entry = self.result.get(side, {})
+            return {
+                "display_name": entry.get("display_name", ""),
+                "cards": [card.to_dict() for card in entry.get("cards", [])],
+            }
+
+        return {
+            "winner": winner,
+            "winner_name": winner_name,
+            "reason": self.result.get("reason", "showdown"),
+            "white": side_payload("white"),
+            "black": side_payload("black"),
         }
 
     # ------------------------------------------------------------------
@@ -143,6 +164,14 @@ class Game:
         self._ensure_turn(side)
         if piece_id not in self.pieces or not piece_id.startswith(f"{side}_"):
             raise GameError("Это не ваша фигура.")
+
+        origin = self.pieces[piece_id]
+        if not self._in_bounds(target):
+            raise GameError("Целевая клетка за пределами поля.")
+        if target == origin:
+            raise GameError("Фигура уже стоит на этой клетке.")
+        if self._is_occupied(target, piece_id):
+            raise GameError("Целевая клетка уже занята другой фигурой.")
         if target not in self.movement_targets(piece_id):
             raise GameError("Так эта фигура ходить не может.")
 
@@ -202,6 +231,22 @@ class Game:
             self._finish_game()
             return
         self.current_player = opponent
+
+    def resign(self, side: str) -> None:
+        if self.game_over:
+            raise GameError("Игра уже закончена.")
+        if side not in ("white", "black"):
+            raise GameError("Неизвестная сторона.")
+
+        winner = other_side(side)
+        self.game_over = True
+        self.result = {
+            "winner": winner,
+            "reason": "opponent_left",
+            "resigned_by": side,
+            "white": {"name": "", "display_name": "", "cards": []},
+            "black": {"name": "", "display_name": "", "cards": []},
+        }
 
     # ------------------------------------------------------------------
     # Правила

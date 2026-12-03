@@ -69,6 +69,8 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 await _handle_find_match(session)
             elif message_type == "cancel_search":
                 await _handle_cancel_search(session)
+            elif message_type == "resign":
+                await _handle_resign(session)
             elif message_type == "action":
                 await _handle_action(session, message)
             elif message_type == "ping":
@@ -149,6 +151,45 @@ async def _handle_cancel_search(session: ClientSession) -> None:
 async def _handle_action(session: ClientSession, message: dict) -> None:
     async with turn_lock:
         await _handle_action_locked(session, message)
+
+
+async def _handle_resign(session: ClientSession) -> None:
+    async with turn_lock:
+        if session.game_id is None or session.side is None:
+            await _send(session, {"type": "error", "message": "Вы не в матче."})
+            return
+
+        room = games.get(session.game_id)
+        if room is None:
+            await _send(session, {"type": "error", "message": "Матч не найден."})
+            return
+
+        try:
+            room.game.resign(session.side)
+        except GameError as error:
+            await _send(session, {"type": "error", "message": str(error)})
+            return
+
+        opponent_side = other_side(session.side)
+        opponent_session = room.sessions.get(opponent_side)
+        opponent_state = (
+            room.game.state_for(opponent_side)
+            if opponent_session is not None
+            else None
+        )
+
+        # Завершённый матч больше не нужен: игрок вышел, соперник может искать новый.
+        games.pop(room.room_id, None)
+        for player in room.sessions.values():
+            player.game_id = None
+            player.side = None
+
+        if opponent_session is not None and opponent_state is not None:
+            await _send(
+                opponent_session,
+                {"type": "state", "state": opponent_state},
+            )
+        await _send(session, {"type": "resigned"})
 
 
 async def _handle_action_locked(session: ClientSession, message: dict) -> None:
