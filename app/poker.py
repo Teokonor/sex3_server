@@ -22,9 +22,15 @@ class Card:
     id: str
     rank: int
     suit: str
+    kind: str = "card"
 
     def to_dict(self) -> dict:
-        return {"id": self.id, "rank": self.rank, "suit": self.suit}
+        return {
+            "id": self.id,
+            "rank": self.rank,
+            "suit": self.suit,
+            "kind": self.kind,
+        }
 
 
 def best_hand(cards: Sequence[Card]) -> dict:

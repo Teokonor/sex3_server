@@ -65,6 +65,13 @@ def build_deck() -> list[Card]:
     return deck
 
 
+def build_special_cards() -> list[Card]:
+    return (
+        [Card("m_1", 0, "m", "eliminate") for _ in range(8)]
+        + [Card("m_s", 0, "m", "protect") for _ in range(8)]
+    )
+
+
 def other_side(side: str) -> str:
     return "black" if side == "white" else "white"
 
@@ -80,6 +87,10 @@ class Game:
         self.hands["black"].append(self.deck.pop())
         self.hands["white"].append(self.deck.pop())
 
+        # Специальные карты не раздаются на руку, но участвуют в поле и колоде.
+        self.deck.extend(build_special_cards())
+        random.shuffle(self.deck)
+
         self.board: list[Card | None] = [None] * (BOARD_SIZE * BOARD_SIZE)
         starting_cells = {(1, 4), (3, 4), (1, 0), (3, 0)}
         for index in range(BOARD_SIZE * BOARD_SIZE):
@@ -88,6 +99,7 @@ class Game:
                 self.board[index] = self.deck.pop()
 
         self.community: list[Card | None] = [None] * 5
+        self.community_auras: set[int] = set()
 
         self.pieces: dict[str, tuple[int, int]] = {
             "white_king": (1, 4),
@@ -128,6 +140,7 @@ class Game:
             "current_player": self.current_player,
             "deck_count": len(self.deck),
             "game_over": self.game_over,
+            "community_auras": sorted(self.community_auras),
             "result": self._result_payload() if self.game_over else None,
         }
 
@@ -176,7 +189,14 @@ class Game:
             raise GameError("Так эта фигура ходить не может.")
 
         takes_damage = target in self.protected_cells(other_side(side))
+        origin_index = self._cell_index(origin)
+        origin_was_empty = self.board[origin_index] is None
+
         self.pieces[piece_id] = target
+
+        if origin_was_empty and self.deck:
+            self.board[origin_index] = self.deck.pop()
+
         if takes_damage:
             self._apply_damage(side)
         self._advance_turn()
@@ -185,7 +205,7 @@ class Game:
         self._ensure_turn(side)
         castle_id = f"{side}_castle"
         if castle_id not in self.pieces:
-            raise GameError("У вас больше нет башни.")
+            raise GameError("У вас больше нет пушки.")
         if step not in (-1, 1):
             raise GameError("Неверное направление поворота.")
 
@@ -215,10 +235,45 @@ class Game:
         board_index = self._cell_index(king_cell)
         card = self.board[board_index]
         if card is None:
-            raise GameError("Под королём нет карты.")
+            raise GameError("Под фигурой нет карты.")
+        if card.kind != "card":
+            raise GameError("Особую карту нужно применить к цели.")
 
         self.community[slot_index] = card
         self.board[board_index] = None
+        self.community_auras.discard(slot_index)
+        self._advance_turn()
+
+    def use_special(self, side: str, slot: int) -> None:
+        self._ensure_turn(side)
+        king_id = f"{side}_king"
+        if king_id not in self.pieces:
+            raise GameError("У вас больше нет фигуры.")
+
+        source_cell = self.pieces[king_id]
+        source_index = self._cell_index(source_cell)
+        source_card = self.board[source_index]
+        if source_card is None or source_card.kind not in ("eliminate", "protect"):
+            raise GameError("Под фигурой нет особой карты.")
+        if slot < 0 or slot >= len(self.community):
+            raise GameError("Некорректная общая ячейка.")
+
+        target_card = self.community[slot]
+        if target_card is None:
+            raise GameError("В выбранной общей ячейке нет карты.")
+
+        if source_card.kind == "protect":
+            if slot in self.community_auras:
+                raise GameError("Эта карта уже защищена.")
+            self.community_auras.add(slot)
+        elif source_card.kind == "eliminate":
+            if slot in self.community_auras:
+                self.community_auras.remove(slot)
+            else:
+                self.community[slot] = None
+                self.community_auras.discard(slot)
+
+        self.board[source_index] = None
         self._advance_turn()
 
     def skip(self, side: str) -> None:

@@ -211,6 +211,9 @@ async def _handle_action_locked(session: ClientSession, message: dict) -> None:
                 raise GameError("Некорректная целевая клетка.")
             target = (int(target_raw[0]), int(target_raw[1]))
             room.game.move(session.side, piece, target)
+        elif action == "special":
+            slot = int(message.get("slot", -1))
+            room.game.use_special(session.side, slot)
         elif action == "rotate":
             step = int(message.get("step", 0))
             room.game.rotate(session.side, step)
