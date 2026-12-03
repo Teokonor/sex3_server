@@ -1,0 +1,406 @@
+from __future__ import annotations
+
+import random
+from typing import Iterable
+
+from .poker import (
+    Card,
+    best_hand,
+    combination_cards,
+    compare_scores,
+    is_decided_by_kicker,
+)
+
+BOARD_SIZE = 5
+HP_MAX = 2
+SUITS = ("c", "d", "h", "s")
+RANK_FILE = {
+    2: "2",
+    3: "3",
+    4: "4",
+    5: "5",
+    6: "6",
+    7: "7",
+    8: "8",
+    9: "9",
+    10: "10",
+    11: "j",
+    12: "q",
+    13: "k",
+    14: "a",
+}
+
+ADJACENT_OFFSETS = [
+    (-1, -1), (0, -1), (1, -1),
+    (-1, 0), (1, 0),
+    (-1, 1), (0, 1), (1, 1),
+]
+KNIGHT_OFFSETS = [
+    (1, -2), (2, -1), (2, 1), (1, 2),
+    (-1, 2), (-2, 1), (-2, -1), (-1, -2),
+]
+ROOK_DIRECTIONS = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+BISHOP_DIRECTIONS = [(1, 1), (1, -1), (-1, 1), (-1, -1)]
+QUEEN_DIRECTIONS = ROOK_DIRECTIONS + BISHOP_DIRECTIONS
+
+CASTLE_DIRECTION_ORDER = ["ne", "se", "sw", "nw"]
+CASTLE_DIRECTION_CELLS = {
+    "ne": (1, -1),
+    "se": (1, 1),
+    "sw": (-1, 1),
+    "nw": (-1, -1),
+}
+
+
+class GameError(Exception):
+    pass
+
+
+def build_deck() -> list[Card]:
+    deck: list[Card] = []
+    for suit in SUITS:
+        for rank in range(2, 15):
+            deck.append(Card(f"{suit}_{RANK_FILE[rank]}", rank, suit))
+    return deck
+
+
+def other_side(side: str) -> str:
+    return "black" if side == "white" else "white"
+
+
+class Game:
+    def __init__(self) -> None:
+        self.deck = build_deck()
+        random.shuffle(self.deck)
+
+        self.hands: dict[str, list[Card]] = {"white": [], "black": []}
+        self.hands["black"].append(self.deck.pop())
+        self.hands["white"].append(self.deck.pop())
+        self.hands["black"].append(self.deck.pop())
+        self.hands["white"].append(self.deck.pop())
+
+        self.board: list[Card | None] = [self.deck.pop() for _ in range(BOARD_SIZE * BOARD_SIZE)]
+        self.community: list[Card | None] = [None] * 5
+
+        self.pieces: dict[str, tuple[int, int]] = {
+            "white_king": (1, 4),
+            "white_castle": (3, 4),
+            "black_king": (1, 0),
+            "black_castle": (3, 0),
+        }
+        self.king_hp = {"white": HP_MAX, "black": HP_MAX}
+        self.castle_directions = {"white_castle": "nw", "black_castle": "sw"}
+        self.current_player = "white"
+        self.game_over = False
+        self.result: dict | None = None
+
+    # ------------------------------------------------------------------
+    # Состояние для клиента
+    # ------------------------------------------------------------------
+
+    def state_for(self, side: str) -> dict:
+        opponent = other_side(side)
+        result = None
+        if self.game_over and self.result is not None:
+            winner = self.result["winner"]
+            result = {
+                "winner": winner,
+                "your_name": self.result[side]["name"],
+                "your_display_name": self.result[side]["display_name"],
+                "your_cards": [card.to_dict() for card in self.result[side]["cards"]],
+                "opponent_name": self.result[opponent]["name"],
+                "opponent_display_name": self.result[opponent]["display_name"],
+                "winner_name": (
+                    self.result[winner]["display_name"]
+                    if winner in ("white", "black")
+                    else ""
+                ),
+            }
+
+        return {
+            "you": side,
+            "opponent": opponent,
+            "hand": [card.to_dict() for card in self.hands[side]],
+            "board": [_card_payload(card) for card in self.board],
+            "community": [_card_payload(card) for card in self.community],
+            "pieces": {
+                piece_id: [cell[0], cell[1]]
+                for piece_id, cell in self.pieces.items()
+            },
+            "castle_directions": dict(self.castle_directions),
+            "hp": dict(self.king_hp),
+            "current_player": self.current_player,
+            "deck_count": len(self.deck),
+            "game_over": self.game_over,
+            "result": result,
+        }
+
+    # ------------------------------------------------------------------
+    # Действия игрока
+    # ------------------------------------------------------------------
+
+    def move(self, side: str, piece_id: str, target: tuple[int, int]) -> None:
+        self._ensure_turn(side)
+        if piece_id not in self.pieces or not piece_id.startswith(f"{side}_"):
+            raise GameError("Это не ваша фигура.")
+        if target not in self.movement_targets(piece_id):
+            raise GameError("Так эта фигура ходить не может.")
+
+        takes_damage = target in self.protected_cells(other_side(side))
+        self.pieces[piece_id] = target
+        if takes_damage:
+            self._apply_damage(side)
+        self._advance_turn()
+
+    def rotate(self, side: str, step: int) -> None:
+        self._ensure_turn(side)
+        castle_id = f"{side}_castle"
+        if castle_id not in self.pieces:
+            raise GameError("У вас больше нет башни.")
+        if step not in (-1, 1):
+            raise GameError("Неверное направление поворота.")
+
+        current = self.castle_directions.get(castle_id, "nw")
+        try:
+            index = CASTLE_DIRECTION_ORDER.index(current)
+        except ValueError:
+            index = len(CASTLE_DIRECTION_ORDER) - 1
+        self.castle_directions[castle_id] = CASTLE_DIRECTION_ORDER[
+            (index + step) % len(CASTLE_DIRECTION_ORDER)
+        ]
+        self._advance_turn()
+
+    def collect(self, side: str) -> None:
+        self._ensure_turn(side)
+        if not self.can_collect_for(side):
+            raise GameError("Сейчас нельзя взять карту.")
+
+        slot_index = next(
+            (index for index, card in enumerate(self.community) if card is None),
+            None,
+        )
+        if slot_index is None:
+            raise GameError("Все общие ячейки уже заполнены.")
+
+        king_cell = self.pieces[f"{side}_king"]
+        board_index = self._cell_index(king_cell)
+        card = self.board[board_index]
+        if card is None:
+            raise GameError("Под королём нет карты.")
+
+        self.community[slot_index] = card
+        self.board[board_index] = None
+        self._advance_turn()
+
+    def skip(self, side: str) -> None:
+        self._ensure_turn(side)
+        if self.has_any_action(side):
+            raise GameError("У вас есть доступные ходы.")
+
+        opponent = other_side(side)
+        if not self.has_pieces(opponent):
+            self._finish_game()
+            return
+        self.current_player = opponent
+
+    # ------------------------------------------------------------------
+    # Правила
+    # ------------------------------------------------------------------
+
+    def _ensure_turn(self, side: str) -> None:
+        if self.game_over:
+            raise GameError("Игра уже закончена.")
+        if side != self.current_player:
+            raise GameError("Сейчас не ваш ход.")
+
+    def _advance_turn(self) -> None:
+        if self.all_slots_filled():
+            self._finish_game()
+            return
+
+        next_player = other_side(self.current_player)
+        if not self.has_pieces(next_player):
+            if not self.has_pieces(self.current_player):
+                self._finish_game()
+            return
+
+        self.current_player = next_player
+
+    def _finish_game(self) -> None:
+        self.game_over = True
+
+        white_cards = list(self.hands["white"])
+        black_cards = list(self.hands["black"])
+        for card in self.community:
+            if card is not None:
+                white_cards.append(card)
+                black_cards.append(card)
+
+        white_hand = best_hand(white_cards)
+        black_hand = best_hand(black_cards)
+        comparison = compare_scores(white_hand["score"], black_hand["score"])
+        winner = "white" if comparison > 0 else ("black" if comparison < 0 else "draw")
+
+        white_name = str(white_hand["name"])
+        black_name = str(black_hand["name"])
+        if winner == "white" and is_decided_by_kicker(
+            white_hand["score"], black_hand["score"]
+        ):
+            white_name += "+Старшая карта"
+        elif winner == "black" and is_decided_by_kicker(
+            black_hand["score"], white_hand["score"]
+        ):
+            black_name += "+Старшая карта"
+
+        self.result = {
+            "winner": winner,
+            "white": {
+                "name": white_hand["name"],
+                "display_name": white_name,
+                "cards": combination_cards(white_hand["cards"], white_hand["score"]),
+            },
+            "black": {
+                "name": black_hand["name"],
+                "display_name": black_name,
+                "cards": combination_cards(black_hand["cards"], black_hand["score"]),
+            },
+        }
+
+    def has_pieces(self, side: str) -> bool:
+        return f"{side}_king" in self.pieces or f"{side}_castle" in self.pieces
+
+    def protected_cells(self, side: str) -> set[tuple[int, int]]:
+        castle_id = f"{side}_castle"
+        if castle_id not in self.pieces:
+            return set()
+
+        castle_cell = self.pieces[castle_id]
+        direction = CASTLE_DIRECTION_CELLS.get(
+            self.castle_directions.get(castle_id, "nw"),
+            CASTLE_DIRECTION_CELLS["nw"],
+        )
+        cells: set[tuple[int, int]] = set()
+        for offset in (
+            (direction[0], 0),
+            (0, direction[1]),
+            direction,
+        ):
+            target = (castle_cell[0] + offset[0], castle_cell[1] + offset[1])
+            if self._in_bounds(target):
+                cells.add(target)
+        return cells
+
+    def movement_mode(self, piece_id: str) -> str:
+        card = self.card_under_piece(piece_id)
+        if card is None:
+            return "adjacent"
+        return {
+            11: "knight",
+            12: "bishop",
+            13: "rook",
+            14: "queen",
+        }.get(card.rank, "adjacent")
+
+    def movement_targets(self, piece_id: str) -> list[tuple[int, int]]:
+        if piece_id not in self.pieces:
+            return []
+
+        origin = self.pieces[piece_id]
+        mode = self.movement_mode(piece_id)
+        targets: list[tuple[int, int]] = []
+
+        if mode == "knight":
+            for offset in KNIGHT_OFFSETS:
+                target = (origin[0] + offset[0], origin[1] + offset[1])
+                if self._in_bounds(target) and not self._is_occupied(target, piece_id):
+                    targets.append(target)
+            return targets
+
+        if mode in ("bishop", "rook", "queen"):
+            directions = (
+                BISHOP_DIRECTIONS
+                if mode == "bishop"
+                else ROOK_DIRECTIONS if mode == "rook" else QUEEN_DIRECTIONS
+            )
+            for direction in directions:
+                target = (origin[0] + direction[0], origin[1] + direction[1])
+                while self._in_bounds(target):
+                    if self._is_occupied(target, piece_id):
+                        break
+                    targets.append(target)
+                    target = (target[0] + direction[0], target[1] + direction[1])
+            return targets
+
+        for offset in ADJACENT_OFFSETS:
+            target = (origin[0] + offset[0], origin[1] + offset[1])
+            if self._in_bounds(target) and not self._is_occupied(target, piece_id):
+                targets.append(target)
+        return targets
+
+    def has_any_action(self, side: str) -> bool:
+        if not self.has_pieces(side):
+            return False
+        if f"{side}_castle" in self.pieces:
+            return True
+        if self.can_collect_for(side):
+            return True
+        for piece_id in (f"{side}_king", f"{side}_castle"):
+            if piece_id in self.pieces and self.movement_targets(piece_id):
+                return True
+        return False
+
+    def can_collect_for(self, side: str) -> bool:
+        if self.all_slots_filled():
+            return False
+        king_id = f"{side}_king"
+        if king_id not in self.pieces:
+            return False
+        king_cell = self.pieces[king_id]
+        if self.board[self._cell_index(king_cell)] is None:
+            return False
+        return any(card is None for card in self.community)
+
+    def all_slots_filled(self) -> bool:
+        return all(card is not None for card in self.community)
+
+    def card_under_piece(self, piece_id: str) -> Card | None:
+        if piece_id not in self.pieces:
+            return None
+        return self.board[self._cell_index(self.pieces[piece_id])]
+
+    def _apply_damage(self, side: str) -> None:
+        king_id = f"{side}_king"
+        if king_id not in self.pieces:
+            return
+
+        self.king_hp[side] = max(0, self.king_hp.get(side, HP_MAX) - 1)
+        if self.king_hp[side] > 0:
+            return
+
+        castle_id = f"{side}_castle"
+        self.pieces.pop(king_id, None)
+        if castle_id in self.pieces:
+            castle_cell = self.pieces.pop(castle_id)
+            self.pieces[king_id] = castle_cell
+            self.castle_directions.pop(castle_id, None)
+            self.king_hp[side] = HP_MAX
+        else:
+            self.king_hp[side] = 0
+
+    def _is_occupied(self, cell: tuple[int, int], except_piece_id: str = "") -> bool:
+        for piece_id, piece_cell in self.pieces.items():
+            if piece_id == except_piece_id:
+                continue
+            if piece_cell == cell:
+                return True
+        return False
+
+    def _in_bounds(self, cell: tuple[int, int]) -> bool:
+        return 0 <= cell[0] < BOARD_SIZE and 0 <= cell[1] < BOARD_SIZE
+
+    def _cell_index(self, cell: tuple[int, int]) -> int:
+        return cell[1] * BOARD_SIZE + cell[0]
+
+
+def _card_payload(card: Card | None) -> dict | None:
+    return card.to_dict() if card is not None else None

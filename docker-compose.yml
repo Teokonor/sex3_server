@@ -1,0 +1,19 @@
+services:
+  sex3-server:
+    build:
+      context: .
+    container_name: sex3-server
+    restart: unless-stopped
+    init: true
+    ports:
+      - "3322:3322"
+    environment:
+      APP_HOST: "0.0.0.0"
+      APP_PORT: "3322"
+      LOG_LEVEL: "info"
+    stop_grace_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
