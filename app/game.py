@@ -12,6 +12,9 @@ from .poker import (
 )
 
 BOARD_SIZE = 5
+BOARD_SIZE_OPTIONS = (5, 6, 7)
+CANNON_RANGE_OPTIONS = (2, 3, 4)
+SPECIAL_COUNT_MAX = 15
 HANDS_PUBLIC = True  # Руки открыты. Логика итоговых комбинаций от этого не зависит.
 
 # Настройки партии. Новые варианты правил добавляются сюда и в normalize_settings().
@@ -19,9 +22,16 @@ DEFAULT_SETTINGS = {
     "refill_mode": "immediate",
     "king_hp": 2,
     "castle_hp": 5,
+    "damage_mode": "move",
+    "tarot_enabled": True,
+    "board_size": 5,
+    "cannon_range": 2,
+    "eliminate_count": 8,
+    "protect_count": 8,
 }
 REFILL_MODES = ("immediate", "after_three")
-HP_MIN = 2
+DAMAGE_MODES = ("move", "action", "both")
+HP_MIN = 1
 HP_MAX_CHOICE = 10
 
 
@@ -37,6 +47,32 @@ def _normalize_hp(value: object, default: int | None) -> int | None:
     return default
 
 
+def _normalize_choice(value: object, options: tuple[int, ...], default: int) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    return number if number in options else default
+
+
+def _normalize_count(value: object, default: int) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(0, min(SPECIAL_COUNT_MAX, number))
+
+
+def _normalize_bool(value: object, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        return value.lower() in ("1", "true", "yes", "on")
+    return default
+
+
 def normalize_settings(raw: object) -> dict:
     settings = dict(DEFAULT_SETTINGS)
     if isinstance(raw, dict):
@@ -47,7 +83,42 @@ def normalize_settings(raw: object) -> dict:
             settings["king_hp"] = _normalize_hp(raw["king_hp"], DEFAULT_SETTINGS["king_hp"])
         if "castle_hp" in raw:
             settings["castle_hp"] = _normalize_hp(raw["castle_hp"], DEFAULT_SETTINGS["castle_hp"])
+        damage_mode = raw.get("damage_mode")
+        if damage_mode in DAMAGE_MODES:
+            settings["damage_mode"] = damage_mode
+        if "tarot_enabled" in raw:
+            settings["tarot_enabled"] = _normalize_bool(
+                raw["tarot_enabled"], DEFAULT_SETTINGS["tarot_enabled"]
+            )
+        if "board_size" in raw:
+            settings["board_size"] = _normalize_choice(
+                raw["board_size"], BOARD_SIZE_OPTIONS, DEFAULT_SETTINGS["board_size"]
+            )
+        if "cannon_range" in raw:
+            settings["cannon_range"] = _normalize_choice(
+                raw["cannon_range"], CANNON_RANGE_OPTIONS, DEFAULT_SETTINGS["cannon_range"]
+            )
+        if "eliminate_count" in raw:
+            settings["eliminate_count"] = _normalize_count(
+                raw["eliminate_count"], DEFAULT_SETTINGS["eliminate_count"]
+            )
+        if "protect_count" in raw:
+            settings["protect_count"] = _normalize_count(
+                raw["protect_count"], DEFAULT_SETTINGS["protect_count"]
+            )
     return settings
+
+
+def settings_error(settings: dict) -> str:
+    board_size = int(settings["board_size"])
+    required = board_size * board_size + 8
+    available = 52 + int(settings["eliminate_count"]) + int(settings["protect_count"])
+    if available < required:
+        return (
+            f"Некорректные настройки: для поля {board_size}×{board_size} нужно "
+            f"минимум {required} карт в основной колоде, сейчас {available}."
+        )
+    return ""
 
 
 # Карты таро: (id, вес). Частые карты имеют больший вес, редкие — меньший.
@@ -142,10 +213,10 @@ def build_deck() -> list[Card]:
     return deck
 
 
-def build_special_cards() -> list[Card]:
+def build_special_cards(eliminate_count: int = 8, protect_count: int = 8) -> list[Card]:
     return (
-        [Card("m_1", 0, "m", "eliminate") for _ in range(8)]
-        + [Card("m_s", 0, "m", "protect") for _ in range(8)]
+        [Card("m_1", 0, "m", "eliminate") for _ in range(eliminate_count)]
+        + [Card("m_s", 0, "m", "protect") for _ in range(protect_count)]
     )
 
 
@@ -161,6 +232,10 @@ class Game:
     def __init__(self, settings: dict | None = None) -> None:
         self.settings = normalize_settings(settings)
         self.refill_after_three_done = False
+        self.board_size = int(self.settings["board_size"])
+        self.cannon_range = int(self.settings["cannon_range"])
+        self.tarot_enabled = bool(self.settings["tarot_enabled"])
+        self.discard: list[Card] = []
 
         self.deck = build_deck()
         random.shuffle(self.deck)
@@ -172,19 +247,32 @@ class Game:
         self.hands["white"].append(self.deck.pop())
 
         # Специальные карты не раздаются на руку, но участвуют в поле и колоде.
-        self.deck.extend(build_special_cards())
+        self.deck.extend(
+            build_special_cards(
+                int(self.settings["eliminate_count"]),
+                int(self.settings["protect_count"]),
+            )
+        )
         random.shuffle(self.deck)
 
-        self.tarot_deck = build_tarot_deck()
-        self.board: list[Card | None] = [None] * (BOARD_SIZE * BOARD_SIZE)
-        starting_cells = {(1, 4), (3, 4), (1, 0), (3, 0)}
+        self.tarot_deck = build_tarot_deck() if self.tarot_enabled else []
+        self.board: list[Card | None] = [None] * (self.board_size * self.board_size)
+        n = self.board_size
+        starting_cells = {
+            (1, n - 1), (n - 2, n - 1),
+            (1, 0), (n - 2, 0),
+        }
         available_cells = [
-            (index % BOARD_SIZE, index // BOARD_SIZE)
-            for index in range(BOARD_SIZE * BOARD_SIZE)
-            if (index % BOARD_SIZE, index // BOARD_SIZE) not in starting_cells
+            (index % self.board_size, index // self.board_size)
+            for index in range(self.board_size * self.board_size)
+            if (index % self.board_size, index // self.board_size) not in starting_cells
         ]
 
-        tarot_count = random.choices(range(4), weights=TAROT_COUNT_WEIGHTS)[0]
+        tarot_count = (
+            random.choices(range(4), weights=TAROT_COUNT_WEIGHTS)[0]
+            if self.tarot_enabled
+            else 0
+        )
         tarot_cells = random.sample(available_cells, tarot_count)
         for cell in tarot_cells:
             card = self._draw_tarot_card()
@@ -194,16 +282,18 @@ class Game:
         for cell in available_cells:
             index = self._cell_index(cell)
             if self.board[index] is None:
-                self.board[index] = self.deck.pop()
+                card = self._draw_main_card()
+                if card is not None:
+                    self.board[index] = card
 
         self.community: list[Card | None] = [None] * 5
         self.community_auras: set[int] = set()
 
         self.pieces: dict[str, tuple[int, int]] = {
-            "white_king": (1, 4),
-            "white_castle": (3, 4),
+            "white_king": (1, n - 1),
+            "white_castle": (n - 2, n - 1),
             "black_king": (1, 0),
-            "black_castle": (3, 0),
+            "black_castle": (n - 2, 0),
         }
         self.king_hp_max = self.settings["king_hp"]
         self.castle_hp_max = self.settings["castle_hp"]
@@ -242,6 +332,9 @@ class Game:
             "hp_max": {"king": self.king_hp_max, "castle": self.castle_hp_max},
             "current_player": self.current_player,
             "deck_count": len(self.deck),
+            "discard_count": len(self.discard),
+            "board_size": self.board_size,
+            "cannon_range": self.cannon_range,
             "game_over": self.game_over,
             "settings": dict(self.settings),
             "community_auras": sorted(self.community_auras),
@@ -292,7 +385,10 @@ class Game:
         if target not in self.movement_targets(piece_id):
             raise GameError("Так эта фигура ходить не может.")
 
-        takes_damage = target in self.protected_cells(other_side(side))
+        takes_damage = (
+            self.settings["damage_mode"] in ("move", "both")
+            and target in self.protected_cells(other_side(side))
+        )
         origin_index = self._cell_index(origin)
         origin_was_empty = self.board[origin_index] is None
 
@@ -337,6 +433,7 @@ class Game:
         if card.kind == "tarot":
             # Таро пока ничего не делает: просто освобождает клетку под фигурой.
             self.board[board_index] = None
+            self._damage_for_card_action(side, king_cell)
             self._advance_turn()
             return
 
@@ -354,6 +451,7 @@ class Game:
         self.board[board_index] = None
         self.community_auras.discard(slot_index)
         self._maybe_refill_after_three()
+        self._damage_for_card_action(side, king_cell)
         self._advance_turn()
 
     def use_special(self, side: str, slot: int) -> None:
@@ -382,10 +480,13 @@ class Game:
             if slot in self.community_auras:
                 self.community_auras.remove(slot)
             else:
+                self.discard.append(target_card)
                 self.community[slot] = None
                 self.community_auras.discard(slot)
 
+        self.discard.append(source_card)
         self.board[source_index] = None
+        self._damage_for_card_action(side, source_cell)
         self._advance_turn()
 
     def skip(self, side: str) -> None:
@@ -410,10 +511,10 @@ class Game:
         self.refill_after_three_done = True
         occupied = set(self.pieces.values())
         empty_cells = [
-            (index % BOARD_SIZE, index // BOARD_SIZE)
-            for index in range(BOARD_SIZE * BOARD_SIZE)
+            (index % self.board_size, index // self.board_size)
+            for index in range(self.board_size * self.board_size)
             if self.board[index] is None
-            and (index % BOARD_SIZE, index // BOARD_SIZE) not in occupied
+            and (index % self.board_size, index // self.board_size) not in occupied
         ]
 
         current_tarot = self._tarot_on_board()
@@ -428,24 +529,37 @@ class Game:
             placed_tarot.add(cell)
 
         for cell in empty_cells:
-            if not self.deck:
-                break
             if cell in placed_tarot:
                 continue
-            self.board[self._cell_index(cell)] = self.deck.pop()
+            card = self._draw_main_card()
+            if card is None:
+                break
+            self.board[self._cell_index(cell)] = card
+
+    def _draw_main_card(self) -> Card | None:
+        if not self.deck and self.discard:
+            self.deck = self.discard
+            self.discard = []
+            random.shuffle(self.deck)
+        if not self.deck:
+            return None
+        return self.deck.pop()
 
     def _refill_immediate_cell(self, index: int) -> None:
         current_tarot = self._tarot_on_board()
-        chance = TAROT_REFILL_CHANCE.get(current_tarot, 0.0)
+        chance = TAROT_REFILL_CHANCE.get(current_tarot, 0.0) if self.tarot_enabled else 0.0
         if random.random() < chance:
             card = self._draw_tarot_card()
             if card is not None:
                 self.board[index] = card
                 return
-        if self.deck:
-            self.board[index] = self.deck.pop()
+        card = self._draw_main_card()
+        if card is not None:
+            self.board[index] = card
 
     def _roll_tarot_extra(self, current_tarot: int) -> int:
+        if not self.tarot_enabled:
+            return 0
         weights = TAROT_AFTER_THREE_WEIGHTS.get(current_tarot)
         if weights is None:
             return 0
@@ -555,14 +669,16 @@ class Game:
             CASTLE_DIRECTION_CELLS["nw"],
         )
         cells: set[tuple[int, int]] = set()
-        for offset in (
-            (direction[0], 0),
-            (0, direction[1]),
-            direction,
-        ):
-            target = (castle_cell[0] + offset[0], castle_cell[1] + offset[1])
-            if self._in_bounds(target):
-                cells.add(target)
+        for dx in range(self.cannon_range):
+            for dy in range(self.cannon_range):
+                if dx == 0 and dy == 0:
+                    continue
+                target = (
+                    castle_cell[0] + direction[0] * dx,
+                    castle_cell[1] + direction[1] * dy,
+                )
+                if self._in_bounds(target):
+                    cells.add(target)
         return cells
 
     def movement_mode(self, piece_id: str) -> str:
@@ -646,6 +762,12 @@ class Game:
             return None
         return self.board[self._cell_index(self.pieces[piece_id])]
 
+    def _damage_for_card_action(self, side: str, cell: tuple[int, int]) -> None:
+        if self.settings["damage_mode"] not in ("action", "both"):
+            return
+        if cell in self.protected_cells(other_side(side)):
+            self._apply_damage(side, f"{side}_king")
+
     def _apply_damage(self, side: str, piece_id: str) -> None:
         if piece_id == f"{side}_castle":
             self._damage_castle(side)
@@ -712,10 +834,10 @@ class Game:
         return False
 
     def _in_bounds(self, cell: tuple[int, int]) -> bool:
-        return 0 <= cell[0] < BOARD_SIZE and 0 <= cell[1] < BOARD_SIZE
+        return 0 <= cell[0] < self.board_size and 0 <= cell[1] < self.board_size
 
     def _cell_index(self, cell: tuple[int, int]) -> int:
-        return cell[1] * BOARD_SIZE + cell[0]
+        return cell[1] * self.board_size + cell[0]
 
 
 def _card_payload(card: Card | None) -> dict | None:

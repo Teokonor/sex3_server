@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
-from .game import Game, GameError, normalize_settings, other_side
+from .game import Game, GameError, normalize_settings, other_side, settings_error
 
 app = FastAPI(title="Sex3 Poker Dvor Server")
 
@@ -95,6 +95,12 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
 async def _handle_create_match(session: ClientSession, raw_settings: object) -> None:
     """Создатель ждёт в отдельной очереди; его настройки применяются к партии."""
+    normalized = normalize_settings(raw_settings)
+    error = settings_error(normalized)
+    if error:
+        await _send(session, {"type": "error", "message": error})
+        return
+
     opponent_to_notify: ClientSession | None = None
     match_pairs: list[tuple[ClientSession, str]] = []
     room_for_match: GameRoom | None = None
@@ -106,7 +112,7 @@ async def _handle_create_match(session: ClientSession, raw_settings: object) -> 
             opponent_to_notify = _detach_from_game_locked(session)
 
         _remove_from_queues_locked(session)
-        session.settings = normalize_settings(raw_settings)
+        session.settings = normalized
 
         finder = waiting_finders.pop(0) if waiting_finders else None
         if finder is not None:
