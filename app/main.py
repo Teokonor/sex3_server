@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
-from .game import Game, GameError, other_side
+from .game import Game, GameError, normalize_settings, other_side
 
 app = FastAPI(title="Sex3 Poker Dvor Server")
 
@@ -19,6 +19,8 @@ class ClientSession:
     side: str | None = None
     game_id: str | None = None
     queued: bool = False
+    queue_role: str | None = None
+    settings: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -29,7 +31,8 @@ class GameRoom:
 
 
 sessions: dict[int, ClientSession] = {}
-matchmaking_queue: list[ClientSession] = []
+waiting_creators: list[ClientSession] = []
+waiting_finders: list[ClientSession] = []
 games: dict[str, GameRoom] = {}
 state_lock = asyncio.Lock()
 turn_lock = asyncio.Lock()
@@ -39,7 +42,9 @@ turn_lock = asyncio.Lock()
 async def health() -> dict:
     return {
         "status": "ok",
-        "queue": len(matchmaking_queue),
+        "creators": len(waiting_creators),
+        "finders": len(waiting_finders),
+        "queue": len(waiting_creators) + len(waiting_finders),
         "games": len(games),
     }
 
@@ -65,7 +70,9 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 continue
 
             message_type = message.get("type")
-            if message_type == "find_match":
+            if message_type == "create_match":
+                await _handle_create_match(session, message.get("settings"))
+            elif message_type == "find_match":
                 await _handle_find_match(session)
             elif message_type == "cancel_search":
                 await _handle_cancel_search(session)
@@ -86,33 +93,33 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         await _handle_disconnect(session)
 
 
-async def _handle_find_match(session: ClientSession) -> None:
+async def _handle_create_match(session: ClientSession, raw_settings: object) -> None:
+    """Создатель ждёт в отдельной очереди; его настройки применяются к партии."""
     opponent_to_notify: ClientSession | None = None
     match_pairs: list[tuple[ClientSession, str]] = []
     room_for_match: GameRoom | None = None
     should_wait = False
 
     async with state_lock:
-        # Повторный поиск во время матча = выйти из старого матча.
+        # Повторный поиск/создание во время матча = выйти из старого матча.
         if session.game_id is not None:
             opponent_to_notify = _detach_from_game_locked(session)
 
-        if session.queued:
-            should_wait = True
+        _remove_from_queues_locked(session)
+        session.settings = normalize_settings(raw_settings)
+
+        finder = waiting_finders.pop(0) if waiting_finders else None
+        if finder is not None:
+            room_for_match = _create_match_locked(session, finder, session.settings)
+            match_pairs = [
+                (session, session.side or "white"),
+                (finder, finder.side or "black"),
+            ]
         else:
             session.queued = True
-            matchmaking_queue.append(session)
-
-            if len(matchmaking_queue) >= 2:
-                first = matchmaking_queue.pop(0)
-                second = matchmaking_queue.pop(0)
-                room_for_match = _create_match_locked(first, second)
-                match_pairs = [
-                    (first, first.side or "white"),
-                    (second, second.side or "black"),
-                ]
-            else:
-                should_wait = True
+            session.queue_role = "creator"
+            waiting_creators.append(session)
+            should_wait = True
 
     if opponent_to_notify is not None:
         await _send(opponent_to_notify, {"type": "opponent_left"})
@@ -129,18 +136,57 @@ async def _handle_find_match(session: ClientSession) -> None:
         return
 
     if should_wait:
-        await _send(session, {"type": "searching"})
+        await _send(session, {"type": "searching", "role": "creator"})
+
+
+async def _handle_find_match(session: ClientSession) -> None:
+    """Игрок ищет уже созданный и ожидающий матч."""
+    opponent_to_notify: ClientSession | None = None
+    match_pairs: list[tuple[ClientSession, str]] = []
+    room_for_match: GameRoom | None = None
+    should_wait = False
+
+    async with state_lock:
+        if session.game_id is not None:
+            opponent_to_notify = _detach_from_game_locked(session)
+
+        _remove_from_queues_locked(session)
+        creator = waiting_creators[0] if waiting_creators else None
+        if creator is not None:
+            waiting_creators.pop(0)
+            room_for_match = _create_match_locked(creator, session, creator.settings)
+            match_pairs = [
+                (creator, creator.side or "white"),
+                (session, session.side or "black"),
+            ]
+        else:
+            session.queued = True
+            session.queue_role = "finder"
+            waiting_finders.append(session)
+            should_wait = True
+
+    if opponent_to_notify is not None:
+        await _send(opponent_to_notify, {"type": "opponent_left"})
+
+    if room_for_match is not None:
+        for player, side in match_pairs:
+            await _send(
+                player,
+                {
+                    "type": "match_found",
+                    "state": room_for_match.game.state_for(side),
+                },
+            )
+        return
+
+    if should_wait:
+        await _send(session, {"type": "searching", "role": "finder"})
 
 
 async def _handle_cancel_search(session: ClientSession) -> None:
     opponent_to_notify: ClientSession | None = None
     async with state_lock:
-        if session.queued:
-            try:
-                matchmaking_queue.remove(session)
-            except ValueError:
-                pass
-            session.queued = False
+        _remove_from_queues_locked(session)
         if session.game_id is not None:
             opponent_to_notify = _detach_from_game_locked(session)
 
@@ -238,12 +284,7 @@ async def _handle_action_locked(session: ClientSession, message: dict) -> None:
 async def _handle_disconnect(session: ClientSession) -> None:
     opponent_to_notify: ClientSession | None = None
     async with state_lock:
-        if session.queued:
-            try:
-                matchmaking_queue.remove(session)
-            except ValueError:
-                pass
-            session.queued = False
+        _remove_from_queues_locked(session)
         if session.game_id is not None:
             opponent_to_notify = _detach_from_game_locked(session)
 
@@ -253,23 +294,37 @@ async def _handle_disconnect(session: ClientSession) -> None:
     sessions.pop(id(session.websocket), None)
 
 
-def _create_match_locked(first: ClientSession, second: ClientSession) -> GameRoom:
+def _create_match_locked(
+    creator: ClientSession,
+    finder: ClientSession,
+    settings: dict,
+) -> GameRoom:
     sides = ["white", "black"]
     random.shuffle(sides)
-    first.side, second.side = sides[0], sides[1]
-    first.queued = False
-    second.queued = False
+    creator.side, finder.side = sides[0], sides[1]
+    _remove_from_queues_locked(creator)
+    _remove_from_queues_locked(finder)
 
     room_id = uuid4().hex
     room = GameRoom(
         room_id=room_id,
-        game=Game(),
-        sessions={first.side: first, second.side: second},
+        game=Game(settings=settings),
+        sessions={creator.side: creator, finder.side: finder},
     )
-    first.game_id = room_id
-    second.game_id = room_id
+    creator.game_id = room_id
+    finder.game_id = room_id
     games[room_id] = room
     return room
+
+
+def _remove_from_queues_locked(session: ClientSession) -> None:
+    for queue in (waiting_creators, waiting_finders):
+        try:
+            queue.remove(session)
+        except ValueError:
+            pass
+    session.queued = False
+    session.queue_role = None
 
 
 def _detach_from_game_locked(session: ClientSession) -> ClientSession | None:

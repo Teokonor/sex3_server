@@ -12,9 +12,86 @@ from .poker import (
 )
 
 BOARD_SIZE = 5
-HP_MAX = 2
 HANDS_PUBLIC = True  # Руки открыты. Логика итоговых комбинаций от этого не зависит.
+
+# Настройки партии. Новые варианты правил добавляются сюда и в normalize_settings().
+DEFAULT_SETTINGS = {
+    "refill_mode": "immediate",
+    "king_hp": 2,
+    "castle_hp": 5,
+}
+REFILL_MODES = ("immediate", "after_three")
+HP_MIN = 2
+HP_MAX_CHOICE = 10
+
+
+def _normalize_hp(value: object, default: int | None) -> int | None:
+    if value is None or value == "unlimited":
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    if HP_MIN <= number <= HP_MAX_CHOICE:
+        return number
+    return default
+
+
+def normalize_settings(raw: object) -> dict:
+    settings = dict(DEFAULT_SETTINGS)
+    if isinstance(raw, dict):
+        refill_mode = raw.get("refill_mode")
+        if refill_mode in REFILL_MODES:
+            settings["refill_mode"] = refill_mode
+        if "king_hp" in raw:
+            settings["king_hp"] = _normalize_hp(raw["king_hp"], DEFAULT_SETTINGS["king_hp"])
+        if "castle_hp" in raw:
+            settings["castle_hp"] = _normalize_hp(raw["castle_hp"], DEFAULT_SETTINGS["castle_hp"])
+    return settings
+
+
+# Карты таро: (id, вес). Частые карты имеют больший вес, редкие — меньший.
+TAROT_DEFINITIONS = [
+    ("tarot_fool", 30),
+    ("tarot_magician", 22),
+    ("tarot_high_priestess", 18),
+    ("tarot_empress", 14),
+    ("tarot_emperor", 12),
+    ("tarot_hierophant", 11),
+    ("tarot_lovers", 10),
+    ("tarot_chariot", 9),
+    ("tarot_strength", 8),
+    ("tarot_hermit", 7),
+    ("tarot_wheel", 6),
+    ("tarot_justice", 5),
+    ("tarot_hanged_man", 4),
+    ("tarot_death", 3),
+    ("tarot_temperance", 3),
+    ("tarot_devil", 2),
+    ("tarot_tower", 2),
+    ("tarot_star", 2),
+    ("tarot_moon", 2),
+    ("tarot_sun", 2),
+    ("tarot_judgement", 1),
+    ("tarot_world", 1),
+]
+TAROT_WEIGHTS = dict(TAROT_DEFINITIONS)
+TAROT_COUNT_WEIGHTS = [57, 30, 10, 3]  # 0, 1, 2, 3 карты таро на старте
+TAROT_REFILL_CHANCE = {0: 0.43, 1: 0.13, 2: 0.03}  # immediate refill
+TAROT_AFTER_THREE_WEIGHTS = {
+    0: [57, 30, 10, 3],
+    1: [87, 10, 3],
+    2: [97, 3],
+}
+
+
 SUITS = ("c", "d", "h", "s")
+SUIT_FILE = {
+    "c": "clubs",
+    "d": "diamonds",
+    "h": "hearts",
+    "s": "spades",
+}
 RANK_FILE = {
     2: "2",
     3: "3",
@@ -25,10 +102,10 @@ RANK_FILE = {
     8: "8",
     9: "9",
     10: "10",
-    11: "j",
-    12: "q",
-    13: "k",
-    14: "a",
+    11: "jack",
+    12: "queen",
+    13: "king",
+    14: "ace",
 }
 
 ADJACENT_OFFSETS = [
@@ -61,7 +138,7 @@ def build_deck() -> list[Card]:
     deck: list[Card] = []
     for suit in SUITS:
         for rank in range(2, 15):
-            deck.append(Card(f"{suit}_{RANK_FILE[rank]}", rank, suit))
+            deck.append(Card(f"{SUIT_FILE[suit]}_{RANK_FILE[rank]}", rank, suit))
     return deck
 
 
@@ -72,12 +149,19 @@ def build_special_cards() -> list[Card]:
     )
 
 
+def build_tarot_deck() -> list[Card]:
+    return [Card(tarot_id, 0, "t", "tarot") for tarot_id, _weight in TAROT_DEFINITIONS]
+
+
 def other_side(side: str) -> str:
     return "black" if side == "white" else "white"
 
 
 class Game:
-    def __init__(self) -> None:
+    def __init__(self, settings: dict | None = None) -> None:
+        self.settings = normalize_settings(settings)
+        self.refill_after_three_done = False
+
         self.deck = build_deck()
         random.shuffle(self.deck)
 
@@ -91,11 +175,25 @@ class Game:
         self.deck.extend(build_special_cards())
         random.shuffle(self.deck)
 
+        self.tarot_deck = build_tarot_deck()
         self.board: list[Card | None] = [None] * (BOARD_SIZE * BOARD_SIZE)
         starting_cells = {(1, 4), (3, 4), (1, 0), (3, 0)}
-        for index in range(BOARD_SIZE * BOARD_SIZE):
-            x, y = index % BOARD_SIZE, index // BOARD_SIZE
-            if (x, y) not in starting_cells:
+        available_cells = [
+            (index % BOARD_SIZE, index // BOARD_SIZE)
+            for index in range(BOARD_SIZE * BOARD_SIZE)
+            if (index % BOARD_SIZE, index // BOARD_SIZE) not in starting_cells
+        ]
+
+        tarot_count = random.choices(range(4), weights=TAROT_COUNT_WEIGHTS)[0]
+        tarot_cells = random.sample(available_cells, tarot_count)
+        for cell in tarot_cells:
+            card = self._draw_tarot_card()
+            if card is not None:
+                self.board[self._cell_index(cell)] = card
+
+        for cell in available_cells:
+            index = self._cell_index(cell)
+            if self.board[index] is None:
                 self.board[index] = self.deck.pop()
 
         self.community: list[Card | None] = [None] * 5
@@ -107,7 +205,10 @@ class Game:
             "black_king": (1, 0),
             "black_castle": (3, 0),
         }
-        self.king_hp = {"white": HP_MAX, "black": HP_MAX}
+        self.king_hp_max = self.settings["king_hp"]
+        self.castle_hp_max = self.settings["castle_hp"]
+        self.king_hp = {"white": self.king_hp_max, "black": self.king_hp_max}
+        self.castle_hp = {"white": self.castle_hp_max, "black": self.castle_hp_max}
         self.castle_directions = {"white_castle": "nw", "black_castle": "sw"}
         self.current_player = "white"
         self.game_over = False
@@ -137,9 +238,12 @@ class Game:
             },
             "castle_directions": dict(self.castle_directions),
             "hp": dict(self.king_hp),
+            "castle_hp": dict(self.castle_hp),
+            "hp_max": {"king": self.king_hp_max, "castle": self.castle_hp_max},
             "current_player": self.current_player,
             "deck_count": len(self.deck),
             "game_over": self.game_over,
+            "settings": dict(self.settings),
             "community_auras": sorted(self.community_auras),
             "result": self._result_payload() if self.game_over else None,
         }
@@ -194,11 +298,11 @@ class Game:
 
         self.pieces[piece_id] = target
 
-        if origin_was_empty and self.deck:
-            self.board[origin_index] = self.deck.pop()
+        if self.settings["refill_mode"] == "immediate" and origin_was_empty:
+            self._refill_immediate_cell(origin_index)
 
         if takes_damage:
-            self._apply_damage(side)
+            self._apply_damage(side, piece_id)
         self._advance_turn()
 
     def rotate(self, side: str, step: int) -> None:
@@ -224,24 +328,32 @@ class Game:
         if not self.can_collect_for(side):
             raise GameError("Сейчас нельзя взять карту.")
 
-        slot_index = next(
-            (index for index, card in enumerate(self.community) if card is None),
-            None,
-        )
-        if slot_index is None:
-            raise GameError("Все общие ячейки уже заполнены.")
-
         king_cell = self.pieces[f"{side}_king"]
         board_index = self._cell_index(king_cell)
         card = self.board[board_index]
         if card is None:
             raise GameError("Под фигурой нет карты.")
+
+        if card.kind == "tarot":
+            # Таро пока ничего не делает: просто освобождает клетку под фигурой.
+            self.board[board_index] = None
+            self._advance_turn()
+            return
+
         if card.kind != "card":
             raise GameError("Особую карту нужно применить к цели.")
+
+        slot_index = next(
+            (index for index, slot in enumerate(self.community) if slot is None),
+            None,
+        )
+        if slot_index is None:
+            raise GameError("Все общие ячейки уже заполнены.")
 
         self.community[slot_index] = card
         self.board[board_index] = None
         self.community_auras.discard(slot_index)
+        self._maybe_refill_after_three()
         self._advance_turn()
 
     def use_special(self, side: str, slot: int) -> None:
@@ -286,6 +398,69 @@ class Game:
             self._finish_game()
             return
         self.current_player = opponent
+
+    def _maybe_refill_after_three(self) -> None:
+        if self.settings["refill_mode"] != "after_three":
+            return
+        if self.refill_after_three_done:
+            return
+        if sum(card is not None for card in self.community) < 3:
+            return
+
+        self.refill_after_three_done = True
+        occupied = set(self.pieces.values())
+        empty_cells = [
+            (index % BOARD_SIZE, index // BOARD_SIZE)
+            for index in range(BOARD_SIZE * BOARD_SIZE)
+            if self.board[index] is None
+            and (index % BOARD_SIZE, index // BOARD_SIZE) not in occupied
+        ]
+
+        current_tarot = self._tarot_on_board()
+        extra_tarot = self._roll_tarot_extra(current_tarot)
+        tarot_cells = random.sample(empty_cells, min(extra_tarot, len(empty_cells)))
+        placed_tarot: set[tuple[int, int]] = set()
+        for cell in tarot_cells:
+            card = self._draw_tarot_card()
+            if card is None:
+                break
+            self.board[self._cell_index(cell)] = card
+            placed_tarot.add(cell)
+
+        for cell in empty_cells:
+            if not self.deck:
+                break
+            if cell in placed_tarot:
+                continue
+            self.board[self._cell_index(cell)] = self.deck.pop()
+
+    def _refill_immediate_cell(self, index: int) -> None:
+        current_tarot = self._tarot_on_board()
+        chance = TAROT_REFILL_CHANCE.get(current_tarot, 0.0)
+        if random.random() < chance:
+            card = self._draw_tarot_card()
+            if card is not None:
+                self.board[index] = card
+                return
+        if self.deck:
+            self.board[index] = self.deck.pop()
+
+    def _roll_tarot_extra(self, current_tarot: int) -> int:
+        weights = TAROT_AFTER_THREE_WEIGHTS.get(current_tarot)
+        if weights is None:
+            return 0
+        return random.choices(range(len(weights)), weights=weights)[0]
+
+    def _draw_tarot_card(self) -> Card | None:
+        if not self.tarot_deck:
+            return None
+        weights = [TAROT_WEIGHTS.get(card.id, 1) for card in self.tarot_deck]
+        card = random.choices(self.tarot_deck, weights=weights, k=1)[0]
+        self.tarot_deck.remove(card)
+        return card
+
+    def _tarot_on_board(self) -> int:
+        return sum(1 for card in self.board if card is not None and card.kind == "tarot")
 
     def resign(self, side: str) -> None:
         if self.game_over:
@@ -450,15 +625,18 @@ class Game:
         return False
 
     def can_collect_for(self, side: str) -> bool:
-        if self.all_slots_filled():
-            return False
         king_id = f"{side}_king"
         if king_id not in self.pieces:
             return False
         king_cell = self.pieces[king_id]
-        if self.board[self._cell_index(king_cell)] is None:
+        card = self.board[self._cell_index(king_cell)]
+        if card is None:
             return False
-        return any(card is None for card in self.community)
+        if card.kind == "tarot":
+            return True
+        if self.all_slots_filled():
+            return False
+        return any(slot is None for slot in self.community)
 
     def all_slots_filled(self) -> bool:
         return all(card is not None for card in self.community)
@@ -468,12 +646,23 @@ class Game:
             return None
         return self.board[self._cell_index(self.pieces[piece_id])]
 
-    def _apply_damage(self, side: str) -> None:
+    def _apply_damage(self, side: str, piece_id: str) -> None:
+        if piece_id == f"{side}_castle":
+            self._damage_castle(side)
+        else:
+            self._damage_king(side)
+
+    def _damage_king(self, side: str) -> None:
         king_id = f"{side}_king"
         if king_id not in self.pieces:
             return
+        if self.king_hp_max is None:
+            return
+        current = self.king_hp.get(side)
+        if current is None:
+            return
 
-        self.king_hp[side] = max(0, self.king_hp.get(side, HP_MAX) - 1)
+        self.king_hp[side] = max(0, current - 1)
         if self.king_hp[side] > 0:
             return
 
@@ -481,11 +670,38 @@ class Game:
         self.pieces.pop(king_id, None)
         if castle_id in self.pieces:
             castle_cell = self.pieces.pop(castle_id)
-            self.pieces[king_id] = castle_cell
             self.castle_directions.pop(castle_id, None)
-            self.king_hp[side] = HP_MAX
+            self.pieces[king_id] = castle_cell
+            self.king_hp[side] = self._castle_hp_for_new_king(side)
+            self.castle_hp[side] = 0
         else:
             self.king_hp[side] = 0
+
+    def _castle_hp_for_new_king(self, side: str) -> int | None:
+        king_max = self.king_hp_max
+        castle_current = self.castle_hp.get(side)
+        if king_max is None:
+            return None
+        if castle_current is None:
+            return king_max
+        return min(castle_current, king_max)
+
+    def _damage_castle(self, side: str) -> None:
+        castle_id = f"{side}_castle"
+        if castle_id not in self.pieces:
+            return
+        if self.castle_hp_max is None:
+            return
+        current = self.castle_hp.get(side)
+        if current is None:
+            return
+
+        self.castle_hp[side] = max(0, current - 1)
+        if self.castle_hp[side] > 0:
+            return
+
+        self.pieces.pop(castle_id, None)
+        self.castle_directions.pop(castle_id, None)
 
     def _is_occupied(self, cell: tuple[int, int], except_piece_id: str = "") -> bool:
         for piece_id, piece_cell in self.pieces.items():
