@@ -33,7 +33,11 @@ class Card:
         }
 
 
-def best_hand(cards: Sequence[Card]) -> dict:
+def best_hand(
+    cards: Sequence[Card],
+    flush_by_color: bool = False,
+    skip_straight_gap: bool = False,
+) -> dict:
     cards = list(cards)
     if len(cards) < 5:
         return {"score": [], "name": "Нет комбинации", "cards": cards}
@@ -41,7 +45,7 @@ def best_hand(cards: Sequence[Card]) -> dict:
     best_score: list[int] | None = None
     best_cards: list[Card] = []
     for combo in combinations(cards, 5):
-        score = _score_five(combo)
+        score = _score_five(combo, flush_by_color, skip_straight_gap)
         if best_score is None or compare_scores(score, best_score) > 0:
             best_score = score
             best_cards = list(combo)
@@ -111,11 +115,18 @@ def _hand_name(score: Sequence[int]) -> str:
     return HAND_NAMES[score[0]]
 
 
-def _score_five(cards: Sequence[Card]) -> list[int]:
+def _score_five(
+    cards: Sequence[Card],
+    flush_by_color: bool = False,
+    skip_straight_gap: bool = False,
+) -> list[int]:
     ranks = sorted((card.rank for card in cards), reverse=True)
     suits = [card.suit for card in cards]
 
-    flush = len(set(suits)) == 1
+    if flush_by_color:
+        flush = len({suit in ("h", "d") for suit in suits}) == 1
+    else:
+        flush = len(set(suits)) == 1
     unique_ranks = sorted(set(ranks), reverse=True)
 
     straight_high = 0
@@ -124,6 +135,8 @@ def _score_five(cards: Sequence[Card]) -> list[int]:
             straight_high = unique_ranks[0]
         elif unique_ranks == [14, 5, 4, 3, 2]:
             straight_high = 5
+        elif skip_straight_gap and unique_ranks[0] - unique_ranks[4] == 5:
+            straight_high = unique_ranks[0]
 
     counts: dict[int, int] = {}
     for rank in ranks:

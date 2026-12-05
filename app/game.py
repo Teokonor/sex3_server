@@ -13,7 +13,7 @@ from .poker import (
 
 BOARD_SIZE = 5
 BOARD_SIZE_OPTIONS = (5, 6, 7)
-CANNON_RANGE_OPTIONS = (2, 3, 4)
+CANNON_RANGE_OPTIONS = (2, 3)
 SPECIAL_COUNT_MAX = 15
 HANDS_PUBLIC = True  # Руки открыты. Логика итоговых комбинаций от этого не зависит.
 
@@ -123,28 +123,28 @@ def settings_error(settings: dict) -> str:
 
 # Карты таро: (id, вес). Частые карты имеют больший вес, редкие — меньший.
 TAROT_DEFINITIONS = [
-    ("tarot_fool", 30),
-    ("tarot_magician", 22),
-    ("tarot_high_priestess", 18),
-    ("tarot_empress", 14),
-    ("tarot_emperor", 12),
-    ("tarot_hierophant", 11),
-    ("tarot_lovers", 10),
-    ("tarot_chariot", 9),
-    ("tarot_strength", 8),
-    ("tarot_hermit", 7),
-    ("tarot_wheel", 6),
-    ("tarot_justice", 5),
-    ("tarot_hanged_man", 4),
-    ("tarot_death", 3),
-    ("tarot_temperance", 3),
-    ("tarot_devil", 2),
-    ("tarot_tower", 2),
-    ("tarot_star", 2),
-    ("tarot_moon", 2),
-    ("tarot_sun", 2),
-    ("tarot_judgement", 1),
-    ("tarot_world", 1),
+    ("tarot_fool", 0.3),
+    ("tarot_magician", 0.0),
+    ("tarot_high_priestess", 0.1),
+    ("tarot_empress", 0.2),
+    ("tarot_emperor", 0.1),
+    ("tarot_hierophant", 0.1),
+    ("tarot_lovers", 0.1),
+    ("tarot_chariot", 15.0),
+    ("tarot_justice", 5.0),
+    ("tarot_hermit", 5.0),
+    ("tarot_wheel", 3.0),
+    ("tarot_strength", 5.0),
+    ("tarot_hanged_man", 5.0),
+    ("tarot_death", 7.0),
+    ("tarot_temperance", 7.0),
+    ("tarot_devil", 3.0),
+    ("tarot_tower", 8.0),
+    ("tarot_star", 9.0),
+    ("tarot_moon", 9.0),
+    ("tarot_sun", 9.0),
+    ("tarot_judgement", 0.1),
+    ("tarot_world", 9.0),
 ]
 TAROT_WEIGHTS = dict(TAROT_DEFINITIONS)
 TAROT_COUNT_WEIGHTS = [57, 30, 10, 3]  # 0, 1, 2, 3 карты таро на старте
@@ -193,6 +193,12 @@ BISHOP_DIRECTIONS = [(1, 1), (1, -1), (-1, 1), (-1, -1)]
 QUEEN_DIRECTIONS = ROOK_DIRECTIONS + BISHOP_DIRECTIONS
 
 CASTLE_DIRECTION_ORDER = ["ne", "se", "sw", "nw"]
+WALL_DIRECTIONS = {
+    "left": (-1, 0),
+    "right": (1, 0),
+    "up": (0, -1),
+    "down": (0, 1),
+}
 CASTLE_DIRECTION_CELLS = {
     "ne": (1, -1),
     "se": (1, 1),
@@ -303,6 +309,68 @@ class Game:
         self.current_player = "white"
         self.game_over = False
         self.result: dict | None = None
+        self.fool_active = False
+        self.justice_active = False
+        self.hermit_active = False
+        self.pending_tarot: dict | None = None
+        self.walls: set[tuple[str, int, int]] = set()
+        self.empress: dict | None = None
+        self.initial_snapshot = self._snapshot_state()
+
+    def _snapshot_state(self) -> dict:
+        return {
+            "deck": list(self.deck),
+            "discard": list(self.discard),
+            "hands": {side: list(cards) for side, cards in self.hands.items()},
+            "board": list(self.board),
+            "community": list(self.community),
+            "community_auras": set(self.community_auras),
+            "pieces": dict(self.pieces),
+            "king_hp": dict(self.king_hp),
+            "castle_hp": dict(self.castle_hp),
+            "castle_directions": dict(self.castle_directions),
+            "current_player": self.current_player,
+            "tarot_deck": list(self.tarot_deck),
+            "fool_active": self.fool_active,
+            "justice_active": self.justice_active,
+            "hermit_active": self.hermit_active,
+            "walls": set(self.walls),
+            "empress": (
+                {
+                    **self.empress,
+                    "board": list(self.empress.get("board", [])),
+                }
+                if self.empress is not None
+                else None
+            ),
+        }
+
+    def _restore_initial_state(self) -> None:
+        snapshot = self.initial_snapshot
+        self.deck = list(snapshot["deck"])
+        self.discard = list(snapshot["discard"])
+        self.hands = {side: list(cards) for side, cards in snapshot["hands"].items()}
+        self.board = list(snapshot["board"])
+        self.community = list(snapshot["community"])
+        self.community_auras = set(snapshot["community_auras"])
+        self.pieces = dict(snapshot["pieces"])
+        self.king_hp = dict(snapshot["king_hp"])
+        self.castle_hp = dict(snapshot["castle_hp"])
+        self.castle_directions = dict(snapshot["castle_directions"])
+        self.current_player = snapshot["current_player"]
+        self.tarot_deck = list(snapshot["tarot_deck"])
+        self.fool_active = snapshot["fool_active"]
+        self.justice_active = snapshot["justice_active"]
+        self.hermit_active = snapshot["hermit_active"]
+        self.walls = set(snapshot["walls"])
+        empress = snapshot["empress"]
+        self.empress = (
+            {**empress, "board": list(empress["board"])} if empress is not None else None
+        )
+        self.pending_tarot = None
+        self.refill_after_three_done = False
+        self.game_over = False
+        self.result = None
 
     # ------------------------------------------------------------------
     # Состояние для клиента
@@ -338,6 +406,20 @@ class Game:
             "game_over": self.game_over,
             "settings": dict(self.settings),
             "community_auras": sorted(self.community_auras),
+            "tarot_pending": (
+                dict(self.pending_tarot)
+                if self.pending_tarot and self.pending_tarot.get("side") == side
+                else None
+            ),
+            "walls": [[orient, x, y] for orient, x, y in sorted(self.walls)],
+            "empress": (
+                {
+                    **self.empress,
+                    "board": list(self.empress.get("board", [])),
+                }
+                if self.empress is not None
+                else None
+            ),
             "result": self._result_payload() if self.game_over else None,
         }
 
@@ -362,6 +444,7 @@ class Game:
             "winner": winner,
             "winner_name": winner_name,
             "reason": self.result.get("reason", "showdown"),
+            "note": self.result.get("note", ""),
             "white": side_payload("white"),
             "black": side_payload("black"),
         }
@@ -406,6 +489,8 @@ class Game:
         castle_id = f"{side}_castle"
         if castle_id not in self.pieces:
             raise GameError("У вас больше нет пушки.")
+        if self.cannon_range >= 3:
+            raise GameError("Пушка 3×3 не поворачивается.")
         if step not in (-1, 1):
             raise GameError("Неверное направление поворота.")
 
@@ -431,10 +516,12 @@ class Game:
             raise GameError("Под фигурой нет карты.")
 
         if card.kind == "tarot":
-            # Таро пока ничего не делает: просто освобождает клетку под фигурой.
+            # Таро применяется сразу или запрашивает цель у игрока.
             self.board[board_index] = None
             self._damage_for_card_action(side, king_cell)
-            self._advance_turn()
+            outcome = self._apply_tarot_effect(side, card.id)
+            if outcome == "advance":
+                self._advance_turn()
             return
 
         if card.kind != "card":
@@ -453,6 +540,294 @@ class Game:
         self._maybe_refill_after_three()
         self._damage_for_card_action(side, king_cell)
         self._advance_turn()
+
+    def _apply_tarot_effect(self, side: str, tarot_id: str) -> str:
+        effect = tarot_id.removeprefix("tarot_")
+        if effect == "fool":
+            self.fool_active = True
+            return "advance"
+        if effect == "high_priestess":
+            self._refill_field_from_pool()
+            return "advance"
+        if effect == "empress":
+            self.empress = {
+                "active": True,
+                "board": [None] * 9,
+                "x_side": side,
+                "o_side": other_side(side),
+                "turn": side,
+                "winner": None,
+            }
+            return "stop"
+        if effect == "emperor":
+            self._force_finish(
+                random.choice(["white", "black"]),
+                "tarot_emperor",
+                "Правила изменены картой The Emperor: победитель выбран случайно.",
+            )
+            return "stop"
+        if effect == "hierophant":
+            self._restore_initial_state()
+            return "stop"
+        if effect == "lovers":
+            self.hands["white"], self.hands["black"] = self.hands["black"], self.hands["white"]
+            return "advance"
+        if effect == "justice":
+            self.justice_active = True
+            return "advance"
+        if effect == "hermit":
+            self.hermit_active = True
+            return "advance"
+        if effect == "death":
+            opponent = other_side(side)
+            self._apply_damage(opponent, f"{opponent}_king")
+            return "advance"
+        if effect == "temperance":
+            current = self.king_hp.get(side)
+            if current is not None:
+                self.king_hp[side] = current + 1
+            return "advance"
+        if effect == "judgement":
+            self._force_finish(
+                side,
+                "tarot_judgement",
+                "Правила изменены картой Judgement: мгновенная победа.",
+            )
+            return "stop"
+        if effect in (
+            "chariot", "wheel", "strength", "hanged_man", "devil",
+            "star", "moon", "sun", "world", "tower",
+        ):
+            if effect in ("star", "moon", "sun", "world"):
+                if not any(
+                    card is not None and card.kind == "card"
+                    for card in self.community
+                ):
+                    return "advance"
+            if effect == "devil" and all(card is not None for card in self.community):
+                return "advance"
+            if effect == "wheel" and not any(
+                card is not None and card.kind == "card" for card in self.board
+            ):
+                return "advance"
+            self.pending_tarot = {"side": side, "effect": effect, "tarot_id": tarot_id}
+            return "wait"
+        # The Magician пока без эффекта.
+        return "advance"
+
+    def apply_tarot_choice(self, side: str, payload: dict) -> None:
+        self._ensure_turn(side)
+        pending = self.pending_tarot
+        if not pending or pending.get("side") != side:
+            raise GameError("Нет ожидающего эффекта таро.")
+        effect = str(pending.get("effect", ""))
+
+        if effect == "chariot":
+            cell = self._payload_cell(payload)
+            king_id = f"{side}_king"
+            if king_id not in self.pieces:
+                raise GameError("У вас больше нет фигуры.")
+            origin = self.pieces[king_id]
+            if cell == origin:
+                raise GameError("Выберите другую клетку.")
+            if self._is_occupied(cell, king_id):
+                raise GameError("Клетка занята другой фигурой.")
+            self.pieces[king_id] = cell
+            if (
+                self.settings["damage_mode"] in ("move", "both")
+                and cell in self.protected_cells(other_side(side))
+            ):
+                self._apply_damage(side, king_id)
+        elif effect == "wheel":
+            hand_index = int(payload.get("index", -1))
+            hand = self.hands.get(side, [])
+            if hand_index < 0 or hand_index >= len(hand):
+                raise GameError("Некорректная карта в руке.")
+            cell = self._payload_cell(payload)
+            index = self._cell_index(cell)
+            board_card = self.board[index]
+            if board_card is None or board_card.kind != "card":
+                raise GameError("На выбранной клетке нет обычной карты.")
+            self.board[index] = hand[hand_index]
+            hand[hand_index] = board_card
+        elif effect in ("strength", "hanged_man"):
+            delta = 1 if effect == "strength" else -1
+            target = str(payload.get("target", ""))
+            if target == "board":
+                cell = self._payload_cell(payload)
+                index = self._cell_index(cell)
+                card = self.board[index]
+                if card is None or card.kind != "card":
+                    raise GameError("На выбранной клетке нет обычной карты.")
+                self.board[index] = self._adjust_card_rank(card, delta)
+            elif target == "hand":
+                hand_index = int(payload.get("index", -1))
+                hand = self.hands.get(side, [])
+                if hand_index < 0 or hand_index >= len(hand):
+                    raise GameError("Некорректная карта в руке.")
+                hand[hand_index] = self._adjust_card_rank(hand[hand_index], delta)
+            elif target == "community":
+                slot = int(payload.get("slot", -1))
+                if slot < 0 or slot >= len(self.community):
+                    raise GameError("Некорректная общая ячейка.")
+                card = self.community[slot]
+                if card is None or card.kind != "card":
+                    raise GameError("В выбранной ячейке нет обычной карты.")
+                self.community[slot] = self._adjust_card_rank(card, delta)
+            else:
+                raise GameError("Некорректная цель для эффекта таро.")
+        elif effect in ("star", "moon", "sun", "world"):
+            suit = {"star": "d", "moon": "c", "sun": "h", "world": "s"}[effect]
+            slot = int(payload.get("slot", -1))
+            if slot < 0 or slot >= len(self.community):
+                raise GameError("Некорректная общая ячейка.")
+            card = self.community[slot]
+            if card is None or card.kind != "card":
+                raise GameError("В выбранной ячейке нет обычной карты.")
+            self.community[slot] = Card(
+                f"{SUIT_FILE[suit]}_{RANK_FILE[card.rank]}",
+                card.rank,
+                suit,
+            )
+        elif effect == "devil":
+            suit = str(payload.get("suit", ""))
+            if suit not in SUITS:
+                raise GameError("Некорректная масть.")
+            try:
+                rank = int(payload.get("rank", 0))
+            except (TypeError, ValueError):
+                raise GameError("Некорректный номинал.")
+            if rank < 2 or rank > 14:
+                raise GameError("Некорректный номинал.")
+            slot = next(
+                (index for index, card in enumerate(self.community) if card is None),
+                None,
+            )
+            if slot is None:
+                raise GameError("Все общие ячейки уже заполнены.")
+            self.community[slot] = Card(
+                f"{SUIT_FILE[suit]}_{RANK_FILE[rank]}",
+                rank,
+                suit,
+            )
+        elif effect == "tower":
+            point_raw = payload.get("point")
+            if not isinstance(point_raw, list) or len(point_raw) != 2:
+                raise GameError("Некорректная точка стенки.")
+            point = (int(point_raw[0]), int(point_raw[1]))
+            self._place_wall(point, str(payload.get("direction", "")))
+        else:
+            raise GameError("Неизвестный эффект таро.")
+
+        self.pending_tarot = None
+        self._advance_turn()
+
+    def tic_tac_toe(self, side: str, cell: int) -> None:
+        if self.game_over:
+            raise GameError("Игра уже закончена.")
+        if self.empress is None or not self.empress.get("active"):
+            raise GameError("Партия в крестики-нолики не идёт.")
+        if side != self.empress.get("turn"):
+            raise GameError("Сейчас не ваш ход в крестики-нолики.")
+        board = self.empress["board"]
+        if cell < 0 or cell >= 9 or board[cell] is not None:
+            raise GameError("Клетка занята или некорректна.")
+
+        symbol = "X" if side == self.empress["x_side"] else "O"
+        board[cell] = symbol
+        lines = (
+            (0, 1, 2), (3, 4, 5), (6, 7, 8),
+            (0, 3, 6), (1, 4, 7), (2, 5, 8),
+            (0, 4, 8), (2, 4, 6),
+        )
+        winner_symbol = None
+        for a, b, c in lines:
+            if board[a] == board[b] == board[c] is not None:
+                winner_symbol = board[a]
+                break
+
+        if winner_symbol is not None:
+            self.empress["winner"] = winner_symbol
+            self.empress["active"] = False
+            winner_side = (
+                self.empress["x_side"]
+                if winner_symbol == "X"
+                else self.empress["o_side"]
+            )
+            self._force_finish(
+                winner_side,
+                "empress_tictactoe",
+                f"Партия в крестики-нолики: победили {winner_symbol}.",
+            )
+            return
+
+        if all(value is not None for value in board):
+            self.empress["winner"] = "draw"
+            self.empress["active"] = False
+            self._force_finish(
+                "draw",
+                "empress_tictactoe",
+                "Партия в крестики-нолики закончилась вничью.",
+            )
+            return
+
+        self.empress["turn"] = other_side(side)
+
+    def _payload_cell(self, payload: dict) -> tuple[int, int]:
+        raw = payload.get("cell")
+        if not isinstance(raw, list) or len(raw) != 2:
+            raise GameError("Некорректная клетка.")
+        cell = (int(raw[0]), int(raw[1]))
+        if not self._in_bounds(cell):
+            raise GameError("Клетка за пределами поля.")
+        return cell
+
+    def _adjust_card_rank(self, card: Card, delta: int) -> Card:
+        rank = card.rank + delta
+        if rank > 14:
+            rank = 2
+        elif rank < 2:
+            rank = 14
+        return Card(
+            f"{SUIT_FILE[card.suit]}_{RANK_FILE[rank]}",
+            rank,
+            card.suit,
+            "card",
+        )
+
+    def _refill_field_from_pool(self) -> None:
+        for index, card in enumerate(self.board):
+            if card is not None:
+                if card.kind == "card":
+                    self.discard.append(card)
+                self.board[index] = None
+
+        occupied = set(self.pieces.values())
+        for index in range(self.board_size * self.board_size):
+            cell = (index % self.board_size, index // self.board_size)
+            if cell in occupied:
+                continue
+            card = self._draw_main_card()
+            if card is None:
+                break
+            self.board[index] = card
+
+    def _force_finish(self, winner: str, reason: str, note: str) -> None:
+        self._finish_game()
+        if self.result is None:
+            return
+        self.result["winner"] = winner
+        self.result["reason"] = reason
+        self.result["note"] = note
+        self.result["winner_name"] = self.result.get(winner, {}).get("display_name", "")
+        self.game_over = True
+
+    def debug_replace_tarot(self, cell: tuple[int, int], tarot_id: str) -> None:
+        if tarot_id not in TAROT_WEIGHTS:
+            raise GameError("Неизвестная карта таро.")
+        if not self._in_bounds(cell):
+            raise GameError("Клетка за пределами поля.")
+        self.board[self._cell_index(cell)] = Card(tarot_id, 0, "t", "tarot")
 
     def use_special(self, side: str, slot: int) -> None:
         self._ensure_turn(side)
@@ -568,10 +943,10 @@ class Game:
     def _draw_tarot_card(self) -> Card | None:
         if not self.tarot_deck:
             return None
-        weights = [TAROT_WEIGHTS.get(card.id, 1) for card in self.tarot_deck]
-        card = random.choices(self.tarot_deck, weights=weights, k=1)[0]
-        self.tarot_deck.remove(card)
-        return card
+        weights = [TAROT_WEIGHTS.get(card.id, 0.0) for card in self.tarot_deck]
+        if not any(weights):
+            return None
+        return random.choices(self.tarot_deck, weights=weights, k=1)[0]
 
     def _tarot_on_board(self) -> int:
         return sum(1 for card in self.board if card is not None and card.kind == "tarot")
@@ -584,6 +959,8 @@ class Game:
 
         winner = other_side(side)
         self.game_over = True
+        if self.empress is not None:
+            self.empress["active"] = False
         self.result = {
             "winner": winner,
             "reason": "opponent_left",
@@ -599,6 +976,8 @@ class Game:
     def _ensure_turn(self, side: str) -> None:
         if self.game_over:
             raise GameError("Игра уже закончена.")
+        if self.empress is not None and self.empress.get("active"):
+            raise GameError("Сейчас идёт партия в крестики-нолики.")
         if side != self.current_player:
             raise GameError("Сейчас не ваш ход.")
 
@@ -625,8 +1004,16 @@ class Game:
                 white_cards.append(card)
                 black_cards.append(card)
 
-        white_hand = best_hand(white_cards)
-        black_hand = best_hand(black_cards)
+        white_hand = best_hand(
+            white_cards,
+            flush_by_color=self.justice_active,
+            skip_straight_gap=self.hermit_active,
+        )
+        black_hand = best_hand(
+            black_cards,
+            flush_by_color=self.justice_active,
+            skip_straight_gap=self.hermit_active,
+        )
         comparison = compare_scores(white_hand["score"], black_hand["score"])
         winner = "white" if comparison > 0 else ("black" if comparison < 0 else "draw")
 
@@ -641,8 +1028,17 @@ class Game:
         ):
             black_name += "+Старшая карта"
 
+        note = ""
+        if self.fool_active and winner in ("white", "black"):
+            winner = other_side(winner)
+            note = (
+                "Правила изменены картой The Fool: "
+                "игрок с сильнейшей комбинацией проигрывает."
+            )
+
         self.result = {
             "winner": winner,
+            "note": note,
             "white": {
                 "name": white_hand["name"],
                 "display_name": white_name,
@@ -669,6 +1065,16 @@ class Game:
             CASTLE_DIRECTION_CELLS["nw"],
         )
         cells: set[tuple[int, int]] = set()
+        if self.cannon_range == 3:
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    if dx == 0 and dy == 0:
+                        continue
+                    target = (castle_cell[0] + dx, castle_cell[1] + dy)
+                    if self._in_bounds(target):
+                        cells.add(target)
+            return cells
+
         for dx in range(self.cannon_range):
             for dy in range(self.cannon_range):
                 if dx == 0 and dy == 0:
@@ -691,6 +1097,68 @@ class Game:
             13: "rook",
             14: "queen",
         }.get(card.rank, "adjacent")
+
+    def _place_wall(self, point: tuple[int, int], direction: str) -> None:
+        if direction not in WALL_DIRECTIONS:
+            raise GameError("Некорректное направление стенки.")
+        gx, gy = point
+        n = self.board_size
+        if not (0 <= gx <= n and 0 <= gy <= n):
+            raise GameError("Точка стенки за пределами поля.")
+        dx, dy = WALL_DIRECTIONS[direction]
+        if dy == 0 and (gy == 0 or gy == n):
+            raise GameError("Нельзя строить стенку вдоль края поля.")
+        if dx == 0 and (gx == 0 or gx == n):
+            raise GameError("Нельзя строить стенку вдоль края поля.")
+
+        segments: list[tuple[str, int, int]] = []
+        cx, cy = gx, gy
+        for _ in range(2):
+            nx, ny = cx + dx, cy + dy
+            if not (0 <= nx <= n and 0 <= ny <= n):
+                break
+            if dy == 0:
+                segments.append(("h", min(cx, nx), cy))
+            else:
+                segments.append(("v", cx, min(cy, ny)))
+            cx, cy = nx, ny
+        if not segments:
+            raise GameError("Стенка не помещается на поле.")
+        self.walls.update(segments)
+
+    def _wall_path_clear(
+        self, origin: tuple[int, int], target: tuple[int, int]
+    ) -> bool:
+        dx = 0 if target[0] == origin[0] else (1 if target[0] > origin[0] else -1)
+        dy = 0 if target[1] == origin[1] else (1 if target[1] > origin[1] else -1)
+        cx, cy = origin
+        while (cx, cy) != target:
+            nx, ny = cx + dx, cy + dy
+            if self._wall_blocks_step((cx, cy), (nx, ny)):
+                return False
+            cx, cy = nx, ny
+        return True
+
+    def _wall_blocks_step(
+        self, start: tuple[int, int], end: tuple[int, int]
+    ) -> bool:
+        dx = end[0] - start[0]
+        dy = end[1] - start[1]
+        if dx and dy:
+            vx = max(start[0], end[0])
+            vy = max(start[1], end[1])
+            north = ("h", vx - 1, vy) in self.walls
+            south = ("h", vx, vy) in self.walls
+            west = ("v", vx, vy - 1) in self.walls
+            east = ("v", vx, vy) in self.walls
+            if dx * dy > 0:
+                return (north or east) and (south or west)
+            return (north or west) and (south or east)
+        if dx:
+            key = ("v", max(start[0], end[0]), start[1])
+        else:
+            key = ("h", start[0], max(start[1], end[1]))
+        return key in self.walls
 
     def movement_targets(self, piece_id: str) -> list[tuple[int, int]]:
         if piece_id not in self.pieces:
@@ -720,18 +1188,18 @@ class Game:
                         break
                     targets.append(target)
                     target = (target[0] + direction[0], target[1] + direction[1])
-            return targets
+            return [target for target in targets if self._wall_path_clear(origin, target)]
 
         for offset in ADJACENT_OFFSETS:
             target = (origin[0] + offset[0], origin[1] + offset[1])
             if self._in_bounds(target) and not self._is_occupied(target, piece_id):
                 targets.append(target)
-        return targets
+        return [target for target in targets if self._wall_path_clear(origin, target)]
 
     def has_any_action(self, side: str) -> bool:
         if not self.has_pieces(side):
             return False
-        if f"{side}_castle" in self.pieces:
+        if f"{side}_castle" in self.pieces and self.cannon_range == 2:
             return True
         if self.can_collect_for(side):
             return True

@@ -266,6 +266,18 @@ async def _handle_action_locked(session: ClientSession, message: dict) -> None:
         elif action == "special":
             slot = int(message.get("slot", -1))
             room.game.use_special(session.side, slot)
+        elif action == "tarot_choice":
+            room.game.apply_tarot_choice(session.side, message)
+        elif action == "tic_tac_toe":
+            room.game.tic_tac_toe(session.side, int(message.get("cell", -1)))
+        elif action == "debug_tarot":
+            cell_raw = message.get("cell")
+            if not isinstance(cell_raw, list) or len(cell_raw) != 2:
+                raise GameError("Некорректная клетка.")
+            room.game.debug_replace_tarot(
+                (int(cell_raw[0]), int(cell_raw[1])),
+                str(message.get("tarot", "")),
+            )
         elif action == "rotate":
             step = int(message.get("step", 0))
             room.game.rotate(session.side, step)
