@@ -4,11 +4,13 @@ import asyncio
 import json
 import random
 from dataclasses import dataclass, field
+from datetime import datetime
 from uuid import uuid4
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
 from .game import Game, GameError, normalize_settings, other_side, settings_error
+from .replays import get_replay, list_replays, save_replay
 
 app = FastAPI(title="Sex3 Poker Dvor Server")
 
@@ -18,6 +20,7 @@ class ClientSession:
     websocket: WebSocket
     side: str | None = None
     game_id: str | None = None
+    nickname: str = "Игрок"
     queued: bool = False
     queue_role: str | None = None
     settings: dict = field(default_factory=dict)
@@ -28,6 +31,10 @@ class GameRoom:
     room_id: str
     game: Game
     sessions: dict[str, ClientSession] = field(default_factory=dict)
+    started_at: datetime = field(default_factory=datetime.now)
+    initial_state: dict = field(default_factory=dict)
+    events: list[dict] = field(default_factory=list)
+    replay_saved: bool = False
 
 
 sessions: dict[int, ClientSession] = {}
@@ -71,15 +78,27 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
             message_type = message.get("type")
             if message_type == "create_match":
-                await _handle_create_match(session, message.get("settings"))
+                await _handle_create_match(
+                    session,
+                    message.get("settings"),
+                    message.get("nickname"),
+                )
             elif message_type == "find_match":
-                await _handle_find_match(session)
+                await _handle_find_match(session, message.get("nickname"))
             elif message_type == "cancel_search":
                 await _handle_cancel_search(session)
             elif message_type == "resign":
                 await _handle_resign(session)
             elif message_type == "action":
                 await _handle_action(session, message)
+            elif message_type == "list_replays":
+                await _send(session, {"type": "replays", "items": list_replays()})
+            elif message_type == "get_replay":
+                replay = get_replay(str(message.get("id", "")))
+                if replay is None:
+                    await _send(session, {"type": "error", "message": "Повтор не найден."})
+                else:
+                    await _send(session, {"type": "replay", "replay": replay})
             elif message_type == "ping":
                 await _send(session, {"type": "pong"})
             else:
@@ -93,8 +112,14 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         await _handle_disconnect(session)
 
 
-async def _handle_create_match(session: ClientSession, raw_settings: object) -> None:
+async def _handle_create_match(
+    session: ClientSession,
+    raw_settings: object,
+    nickname: object = None,
+) -> None:
     """Создатель ждёт в отдельной очереди; его настройки применяются к партии."""
+    if nickname is not None:
+        session.nickname = str(nickname)
     normalized = normalize_settings(raw_settings)
     error = settings_error(normalized)
     if error:
@@ -145,8 +170,10 @@ async def _handle_create_match(session: ClientSession, raw_settings: object) -> 
         await _send(session, {"type": "searching", "role": "creator"})
 
 
-async def _handle_find_match(session: ClientSession) -> None:
+async def _handle_find_match(session: ClientSession, nickname: object = None) -> None:
     """Игрок ищет уже созданный и ожидающий матч."""
+    if nickname is not None:
+        session.nickname = str(nickname)
     opponent_to_notify: ClientSession | None = None
     match_pairs: list[tuple[ClientSession, str]] = []
     room_for_match: GameRoom | None = None
@@ -222,6 +249,8 @@ async def _handle_resign(session: ClientSession) -> None:
             await _send(session, {"type": "error", "message": str(error)})
             return
 
+        _record_room_action(room, session.side, "resign", {"type": "action", "action": "resign"})
+
         opponent_side = other_side(session.side)
         opponent_session = room.sessions.get(opponent_side)
         opponent_state = (
@@ -291,6 +320,9 @@ async def _handle_action_locked(session: ClientSession, message: dict) -> None:
         await _send(session, {"type": "error", "message": str(error)})
         return
 
+    if action != "debug_tarot":
+        _record_room_action(room, session.side, str(action), message)
+
     payloads = {
         side: room.game.state_for(side)
         for side in room.sessions
@@ -324,11 +356,17 @@ def _create_match_locked(
     _remove_from_queues_locked(finder)
 
     room_id = uuid4().hex
+    nicknames = {
+        creator.side: creator.nickname,
+        finder.side: finder.nickname,
+    }
     room = GameRoom(
         room_id=room_id,
-        game=Game(settings=settings),
+        game=Game(settings=settings, nicknames=nicknames),
         sessions={creator.side: creator, finder.side: finder},
+        started_at=datetime.now(),
     )
+    room.initial_state = room.game.state_for("white")
     creator.game_id = room_id
     finder.game_id = room_id
     games[room_id] = room
@@ -343,6 +381,47 @@ def _remove_from_queues_locked(session: ClientSession) -> None:
             pass
     session.queued = False
     session.queue_role = None
+
+
+def _record_room_action(
+    room: GameRoom,
+    side: str,
+    action: str,
+    message: dict,
+) -> None:
+    if room.replay_saved:
+        return
+    payload = {
+        key: value
+        for key, value in message.items()
+        if key not in ("type",)
+    }
+    room.events.append({
+        "at": datetime.now().isoformat(timespec="milliseconds"),
+        "side": side,
+        "nickname": room.game.nicknames.get(side, ""),
+        "action": action,
+        "payload": payload,
+        "state": room.game.state_for("white"),
+    })
+    if room.game.game_over:
+        _persist_replay(room)
+
+
+def _persist_replay(room: GameRoom) -> None:
+    if room.replay_saved:
+        return
+    room.replay_saved = True
+    try:
+        save_replay(
+            room.game,
+            room.started_at,
+            room.initial_state,
+            room.events,
+        )
+    except Exception:
+        # Запись повтора не должна ломать саму партию.
+        pass
 
 
 def _detach_from_game_locked(session: ClientSession) -> ClientSession | None:

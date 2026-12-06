@@ -116,12 +116,16 @@ python run.py
 Команды клиента:
 
 ```json
-{"type": "create_match", "settings": {"refill_mode": "after_three", "damage_mode": "both", "king_hp": 4, "castle_hp": null}}
-{"type": "find_match"}
+{"type": "create_match", "nickname": "Alice", "settings": {"refill_mode": "after_three", "damage_mode": "both", "board_size": 7, "king_hp": 4, "castle_hp": null}}
+{"type": "find_match", "nickname": "Bob"}
 {"type": "cancel_search"}
 {"type": "resign"}
+{"type": "list_replays"}
+{"type": "get_replay", "id": "2026/12/05/2026-12-05 17-39-36-714 Alice vs Bob.json"}
 {"type": "action", "action": "move", "piece": "white_king", "to": [2, 3]}
 {"type": "action", "action": "special", "slot": 2}
+{"type": "action", "action": "tarot_choice", "cell": [2, 3]}
+{"type": "action", "action": "tic_tac_toe", "cell": 4}
 {"type": "action", "action": "rotate", "step": -1}
 {"type": "action", "action": "collect"}
 {"type": "action", "action": "skip"}
@@ -133,9 +137,15 @@ python run.py
 - `searching` — игрок в очереди; поле `role` равно `creator` или `finder`;
 - `match_found` — матч найден, внутри `state` состояние для этого игрока;
 - `state` — обновление состояния после хода;
+- `replays` — список повторов в `items`;
+- `replay` — полный файл повтора в `replay`;
 - `error` — некорректная команда/ход;
 - `opponent_left` — соперник отключился;
 - `resigned` — подтверждение выхода из матча.
+
+Никнейм передаётся клиентом при `create_match`/`find_match`, не проверяется сервером и
+сохраняется в состоянии (`nickname`, `opponent_nickname`, `nicknames`). Никнеймы могут
+совпадать.
 
 Руки сейчас открыты: в состоянии приходят своя рука (`hand`) и рука соперника
 (`opponent_hand`). Это управляется флагом `HANDS_PUBLIC` в `app/game.py`.
@@ -239,6 +249,21 @@ The Empress запускает партию в крестики-нолики: X 
 
 Стартовые клетки фигур пустые (`m_0` на клиенте), фигуры и пушки стоят на расстоянии
 1 от углов поля.
+
+### Повторы
+
+В папке `sex3_server/replays` создаются подпапки `год/месяц/день`. Файл повтора —
+JSON с именем вида `2026-12-05 17-39-36-714 Alice vs Bob.json`. В нём сохраняются:
+
+- дата и время старта и окончания;
+- никнеймы белых и чёрных;
+- настройки партии и текстовое описание правил;
+- полное начальное состояние;
+- список ходов с датой, стороной, действием и состоянием после хода;
+- итог партии.
+
+Рядом ведётся `replays/index.json` со списком всех повторов. Список запрашивается через
+`list_replays`, конкретный повтор — через `get_replay`.
 
 ## Проверка
 

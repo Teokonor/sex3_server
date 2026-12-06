@@ -235,8 +235,13 @@ def other_side(side: str) -> str:
 
 
 class Game:
-    def __init__(self, settings: dict | None = None) -> None:
+    def __init__(self, settings: dict | None = None, nicknames: dict | None = None) -> None:
         self.settings = normalize_settings(settings)
+        nick_data = nicknames if isinstance(nicknames, dict) else {}
+        self.nicknames = {
+            "white": str(nick_data.get("white") or "Игрок"),
+            "black": str(nick_data.get("black") or "Игрок"),
+        }
         self.refill_after_three_done = False
         self.board_size = int(self.settings["board_size"])
         self.cannon_range = int(self.settings["cannon_range"])
@@ -343,6 +348,7 @@ class Game:
                 if self.empress is not None
                 else None
             ),
+            "nicknames": dict(self.nicknames),
         }
 
     def _restore_initial_state(self) -> None:
@@ -363,6 +369,7 @@ class Game:
         self.justice_active = snapshot["justice_active"]
         self.hermit_active = snapshot["hermit_active"]
         self.walls = set(snapshot["walls"])
+        self.nicknames = dict(snapshot["nicknames"])
         empress = snapshot["empress"]
         self.empress = (
             {**empress, "board": list(empress["board"])} if empress is not None else None
@@ -381,6 +388,9 @@ class Game:
         return {
             "you": side,
             "opponent": opponent,
+            "nickname": self.nicknames.get(side, "Игрок"),
+            "opponent_nickname": self.nicknames.get(opponent, "Игрок"),
+            "nicknames": dict(self.nicknames),
             "hand": [card.to_dict() for card in self.hands[side]],
             "opponent_hand": (
                 [card.to_dict() for card in self.hands[opponent]]
