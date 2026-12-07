@@ -10,9 +10,12 @@ COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
+COPY alembic ./alembic
+COPY alembic.ini ./
 COPY run.py ./
 
-RUN useradd --create-home --uid 10001 appuser \
+RUN mkdir -p /srv/app/data \
+    && useradd --create-home --uid 10001 appuser \
     && chown -R appuser:appuser /srv/app
 USER appuser
 

@@ -35,14 +35,23 @@ def describe_settings(settings: dict) -> str:
         "ПРАВИЛА ЭТОЙ ПАРТИИ",
         "",
         f"Поле: {int(settings.get('board_size', 5))}×{int(settings.get('board_size', 5))}.",
+        f"Общих ячеек: {int(settings.get('community_slots', 5))}.",
         f"Восполнение пустых клеток: {refill}.",
         f"Нанесение урона: {damage}.",
         f"Карты таро: {'используются' if settings.get('tarot_enabled', True) else 'не используются'}.",
+        f"Вероятности таро (1–5 карт): {settings.get('tarot_probabilities', [30, 10, 3, 0, 0])}.",
         f"Здоровье фигуры: {hp_king_text}.",
         f"Здоровье пушки: {hp_castle_text}.",
         f"Дальность пушки: {cannon_text}.",
         f"Карт ликвидации: {int(settings.get('eliminate_count', 8))}.",
         f"Карт защиты: {int(settings.get('protect_count', 8))}.",
+        f"Таймер: {int(settings.get('clock_start', 900)) // 60} мин + {int(settings.get('clock_increment', 10))} сек за ход.",
+        (
+            f"Контроль на {int(settings.get('clock_control_move', 40))}-м ходу: "
+            f"+{int(settings.get('clock_control_bonus', 400))} сек."
+            if settings.get("clock_control_enabled", True)
+            else "Без дополнительного контроля времени."
+        ),
         "",
         "Ходы по очереди. Фигура и пушка ходят на одну клетку; карта под фигурой",
         "может дать ход коня, слона, ладьи или ферзя. Пушка защищает свою зону.",

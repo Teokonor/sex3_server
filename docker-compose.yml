@@ -11,6 +11,10 @@ services:
       APP_HOST: "0.0.0.0"
       APP_PORT: "3322"
       LOG_LEVEL: "info"
+      SEX3_DB_PATH: "/srv/app/data/sex3.db"
+    volumes:
+      - ./data:/srv/app/data
+      - ./replays:/srv/app/replays
     stop_grace_period: 10s
     logging:
       driver: json-file

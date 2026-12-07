@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import random
+import time
 from typing import Iterable
 
 from .poker import (
     Card,
     best_hand,
-    combination_cards,
     compare_scores,
     is_decided_by_kicker,
 )
@@ -25,14 +25,23 @@ DEFAULT_SETTINGS = {
     "damage_mode": "move",
     "tarot_enabled": True,
     "board_size": 5,
+    "community_slots": 5,
     "cannon_range": 2,
     "eliminate_count": 8,
     "protect_count": 8,
+    "tarot_probabilities": [30, 10, 3, 0, 0],
+    "clock_start": 900,
+    "clock_increment": 10,
+    "clock_control_enabled": True,
+    "clock_control_move": 40,
+    "clock_control_bonus": 400,
 }
 REFILL_MODES = ("immediate", "after_three")
 DAMAGE_MODES = ("move", "action", "both")
 HP_MIN = 1
 HP_MAX_CHOICE = 10
+COMMUNITY_SLOTS_OPTIONS = (5, 6, 7)
+DEFAULT_TAROT_PROBABILITIES = [30, 10, 3, 0, 0]
 
 
 def _normalize_hp(value: object, default: int | None) -> int | None:
@@ -73,8 +82,36 @@ def _normalize_bool(value: object, default: bool) -> bool:
     return default
 
 
+def _normalize_probabilities(value: object) -> list[int]:
+    if not isinstance(value, (list, tuple)) or len(value) != 5:
+        return list(DEFAULT_TAROT_PROBABILITIES)
+    result: list[int] = []
+    for item in value:
+        try:
+            number = int(item)
+        except (TypeError, ValueError):
+            number = 0
+        result.append(max(0, min(100, number)))
+    for index in range(1, 5):
+        result[index] = min(result[index], result[index - 1])
+    remaining = 100
+    for index in range(5):
+        result[index] = min(result[index], remaining)
+        remaining -= result[index]
+    return result
+
+
+def _normalize_clock_int(value: object, default: int, minimum: int, maximum: int) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, min(maximum, number))
+
+
 def normalize_settings(raw: object) -> dict:
     settings = dict(DEFAULT_SETTINGS)
+    settings["tarot_probabilities"] = list(DEFAULT_TAROT_PROBABILITIES)
     if isinstance(raw, dict):
         refill_mode = raw.get("refill_mode")
         if refill_mode in REFILL_MODES:
@@ -94,6 +131,10 @@ def normalize_settings(raw: object) -> dict:
             settings["board_size"] = _normalize_choice(
                 raw["board_size"], BOARD_SIZE_OPTIONS, DEFAULT_SETTINGS["board_size"]
             )
+        if "community_slots" in raw:
+            settings["community_slots"] = _normalize_choice(
+                raw["community_slots"], COMMUNITY_SLOTS_OPTIONS, DEFAULT_SETTINGS["community_slots"]
+            )
         if "cannon_range" in raw:
             settings["cannon_range"] = _normalize_choice(
                 raw["cannon_range"], CANNON_RANGE_OPTIONS, DEFAULT_SETTINGS["cannon_range"]
@@ -105,6 +146,28 @@ def normalize_settings(raw: object) -> dict:
         if "protect_count" in raw:
             settings["protect_count"] = _normalize_count(
                 raw["protect_count"], DEFAULT_SETTINGS["protect_count"]
+            )
+        if "tarot_probabilities" in raw:
+            settings["tarot_probabilities"] = _normalize_probabilities(raw["tarot_probabilities"])
+        if "clock_start" in raw:
+            settings["clock_start"] = _normalize_clock_int(
+                raw["clock_start"], DEFAULT_SETTINGS["clock_start"], 60, 3600
+            )
+        if "clock_increment" in raw:
+            settings["clock_increment"] = _normalize_clock_int(
+                raw["clock_increment"], DEFAULT_SETTINGS["clock_increment"], 0, 300
+            )
+        if "clock_control_enabled" in raw:
+            settings["clock_control_enabled"] = _normalize_bool(
+                raw["clock_control_enabled"], DEFAULT_SETTINGS["clock_control_enabled"]
+            )
+        if "clock_control_move" in raw:
+            settings["clock_control_move"] = _normalize_clock_int(
+                raw["clock_control_move"], DEFAULT_SETTINGS["clock_control_move"], 1, 100
+            )
+        if "clock_control_bonus" in raw:
+            settings["clock_control_bonus"] = _normalize_clock_int(
+                raw["clock_control_bonus"], DEFAULT_SETTINGS["clock_control_bonus"], 0, 3600
             )
     return settings
 
@@ -147,13 +210,6 @@ TAROT_DEFINITIONS = [
     ("tarot_world", 9.0),
 ]
 TAROT_WEIGHTS = dict(TAROT_DEFINITIONS)
-TAROT_COUNT_WEIGHTS = [57, 30, 10, 3]  # 0, 1, 2, 3 карты таро на старте
-TAROT_REFILL_CHANCE = {0: 0.43, 1: 0.13, 2: 0.03}  # immediate refill
-TAROT_AFTER_THREE_WEIGHTS = {
-    0: [57, 30, 10, 3],
-    1: [87, 10, 3],
-    2: [97, 3],
-}
 
 
 SUITS = ("c", "d", "h", "s")
@@ -242,6 +298,16 @@ class Game:
             "white": str(nick_data.get("white") or "Игрок"),
             "black": str(nick_data.get("black") or "Игрок"),
         }
+        self.community_slots = int(self.settings["community_slots"])
+        self.tarot_probabilities = list(self.settings["tarot_probabilities"])
+        self.clock_start = int(self.settings["clock_start"])
+        self.clock_increment = int(self.settings["clock_increment"])
+        self.clock_control_enabled = bool(self.settings["clock_control_enabled"])
+        self.clock_control_move = int(self.settings["clock_control_move"])
+        self.clock_control_bonus = int(self.settings["clock_control_bonus"])
+        self.clock_remaining = {"white": self.clock_start, "black": self.clock_start}
+        self.clock_move_counts = {"white": 0, "black": 0}
+        self.clock_last_tick = time.monotonic()
         self.refill_after_three_done = False
         self.board_size = int(self.settings["board_size"])
         self.cannon_range = int(self.settings["cannon_range"])
@@ -279,11 +345,7 @@ class Game:
             if (index % self.board_size, index // self.board_size) not in starting_cells
         ]
 
-        tarot_count = (
-            random.choices(range(4), weights=TAROT_COUNT_WEIGHTS)[0]
-            if self.tarot_enabled
-            else 0
-        )
+        tarot_count = self._roll_initial_tarot_count() if self.tarot_enabled else 0
         tarot_cells = random.sample(available_cells, tarot_count)
         for cell in tarot_cells:
             card = self._draw_tarot_card()
@@ -297,7 +359,7 @@ class Game:
                 if card is not None:
                     self.board[index] = card
 
-        self.community: list[Card | None] = [None] * 5
+        self.community: list[Card | None] = [None] * self.community_slots
         self.community_auras: set[int] = set()
 
         self.pieces: dict[str, tuple[int, int]] = {
@@ -349,6 +411,8 @@ class Game:
                 else None
             ),
             "nicknames": dict(self.nicknames),
+            "clock_remaining": dict(self.clock_remaining),
+            "clock_move_counts": dict(self.clock_move_counts),
         }
 
     def _restore_initial_state(self) -> None:
@@ -370,6 +434,9 @@ class Game:
         self.hermit_active = snapshot["hermit_active"]
         self.walls = set(snapshot["walls"])
         self.nicknames = dict(snapshot["nicknames"])
+        self.clock_remaining = dict(snapshot["clock_remaining"])
+        self.clock_move_counts = dict(snapshot["clock_move_counts"])
+        self.clock_last_tick = time.monotonic()
         empress = snapshot["empress"]
         self.empress = (
             {**empress, "board": list(empress["board"])} if empress is not None else None
@@ -400,6 +467,7 @@ class Game:
             "hands_public": HANDS_PUBLIC,
             "board": [_card_payload(card) for card in self.board],
             "community": [_card_payload(card) for card in self.community],
+            "community_size": len(self.community),
             "pieces": {
                 piece_id: [cell[0], cell[1]]
                 for piece_id, cell in self.pieces.items()
@@ -430,6 +498,7 @@ class Game:
                 if self.empress is not None
                 else None
             ),
+            "clock": self.clock_payload(),
             "result": self._result_payload() if self.game_over else None,
         }
 
@@ -683,6 +752,8 @@ class Game:
                 card = self.community[slot]
                 if card is None or card.kind != "card":
                     raise GameError("В выбранной ячейке нет обычной карты.")
+                if slot in self.community_auras:
+                    raise GameError("Защищённую карту нельзя изменить.")
                 self.community[slot] = self._adjust_card_rank(card, delta)
             else:
                 raise GameError("Некорректная цель для эффекта таро.")
@@ -694,6 +765,8 @@ class Game:
             card = self.community[slot]
             if card is None or card.kind != "card":
                 raise GameError("В выбранной ячейке нет обычной карты.")
+            if slot in self.community_auras:
+                raise GameError("Защищённую карту нельзя изменить.")
             self.community[slot] = Card(
                 f"{SUIT_FILE[suit]}_{RANK_FILE[card.rank]}",
                 card.rank,
@@ -883,6 +956,7 @@ class Game:
         if not self.has_pieces(opponent):
             self._finish_game()
             return
+        self._award_clock(side)
         self.current_player = opponent
 
     def _maybe_refill_after_three(self) -> None:
@@ -930,9 +1004,16 @@ class Game:
             return None
         return self.deck.pop()
 
+    def _roll_initial_tarot_count(self) -> int:
+        probabilities = self.tarot_probabilities
+        weights = [100 - sum(probabilities)] + probabilities
+        return random.choices(range(6), weights=weights)[0]
+
     def _refill_immediate_cell(self, index: int) -> None:
         current_tarot = self._tarot_on_board()
-        chance = TAROT_REFILL_CHANCE.get(current_tarot, 0.0) if self.tarot_enabled else 0.0
+        chance = 0.0
+        if self.tarot_enabled and current_tarot < 5:
+            chance = sum(self.tarot_probabilities[current_tarot:]) / 100.0
         if random.random() < chance:
             card = self._draw_tarot_card()
             if card is not None:
@@ -943,11 +1024,11 @@ class Game:
             self.board[index] = card
 
     def _roll_tarot_extra(self, current_tarot: int) -> int:
-        if not self.tarot_enabled:
+        if not self.tarot_enabled or current_tarot >= 5:
             return 0
-        weights = TAROT_AFTER_THREE_WEIGHTS.get(current_tarot)
-        if weights is None:
-            return 0
+        probabilities = self.tarot_probabilities
+        no_extra = 100 - sum(probabilities[current_tarot:])
+        weights = [no_extra] + probabilities[current_tarot:]
         return random.choices(range(len(weights)), weights=weights)[0]
 
     def _draw_tarot_card(self) -> Card | None:
@@ -983,6 +1064,51 @@ class Game:
     # Правила
     # ------------------------------------------------------------------
 
+    def clock_payload(self) -> dict:
+        return {
+            "white": max(0.0, float(self.clock_remaining["white"])),
+            "black": max(0.0, float(self.clock_remaining["black"])),
+            "current": self.current_player,
+            "move_counts": dict(self.clock_move_counts),
+            "start": self.clock_start,
+            "increment": self.clock_increment,
+            "control_enabled": self.clock_control_enabled,
+            "control_move": self.clock_control_move,
+            "control_bonus": self.clock_control_bonus,
+        }
+
+    def sync_clock(self) -> bool:
+        if self.game_over:
+            return False
+        now = time.monotonic()
+        if self.empress is not None and self.empress.get("active"):
+            self.clock_last_tick = now
+            return False
+        elapsed = max(0.0, now - self.clock_last_tick)
+        self.clock_last_tick = now
+        side = self.current_player
+        self.clock_remaining[side] = max(0.0, self.clock_remaining[side] - elapsed)
+        if self.clock_remaining[side] > 0:
+            return False
+        winner = other_side(side)
+        self._force_finish(
+            winner,
+            "timeout",
+            f"Время закончилось: {self.nicknames.get(side, side)} проиграл.",
+        )
+        return True
+
+    def _award_clock(self, side: str) -> None:
+        self.clock_remaining[side] = max(0.0, self.clock_remaining[side])
+        self.clock_remaining[side] += self.clock_increment
+        self.clock_move_counts[side] += 1
+        if (
+            self.clock_control_enabled
+            and self.clock_move_counts[side] == self.clock_control_move
+        ):
+            self.clock_remaining[side] += self.clock_control_bonus
+        self.clock_last_tick = time.monotonic()
+
     def _ensure_turn(self, side: str) -> None:
         if self.game_over:
             raise GameError("Игра уже закончена.")
@@ -992,6 +1118,7 @@ class Game:
             raise GameError("Сейчас не ваш ход.")
 
     def _advance_turn(self) -> None:
+        self._award_clock(self.current_player)
         if self.all_slots_filled():
             self._finish_game()
             return
@@ -1052,12 +1179,12 @@ class Game:
             "white": {
                 "name": white_hand["name"],
                 "display_name": white_name,
-                "cards": combination_cards(white_hand["cards"], white_hand["score"]),
+                "cards": white_hand["cards"],
             },
             "black": {
                 "name": black_hand["name"],
                 "display_name": black_name,
-                "cards": combination_cards(black_hand["cards"], black_hand["score"]),
+                "cards": black_hand["cards"],
             },
         }
 

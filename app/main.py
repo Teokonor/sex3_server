@@ -7,12 +7,100 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from uuid import uuid4
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
+from .auth import (
+    create_user,
+    get_user_by_token,
+    get_user_by_username,
+    issue_token,
+    revoke_token,
+    username_error,
+    verify_password,
+)
+from .db import SessionLocal, get_db, run_migrations
 from .game import Game, GameError, normalize_settings, other_side, settings_error
+from .models import User
 from .replays import get_replay, list_replays, save_replay
 
 app = FastAPI(title="Sex3 Poker Dvor Server")
+
+
+class AuthCredentials(BaseModel):
+    username: str
+    password: str
+
+
+@app.on_event("startup")
+def _startup() -> None:
+    run_migrations()
+
+
+def _auth_user(db: Session, authorization: str | None) -> User | None:
+    if not authorization:
+        return None
+    token = authorization.strip()
+    if token.lower().startswith("bearer "):
+        token = token[7:].strip()
+    return get_user_by_token(db, token)
+
+
+@app.post("/auth/register")
+def auth_register(payload: AuthCredentials, db: Session = Depends(get_db)) -> dict:
+    username = payload.username.strip()
+    error = username_error(username)
+    if error:
+        raise HTTPException(status_code=400, detail=error)
+    if not payload.password:
+        raise HTTPException(status_code=400, detail="Пароль не может быть пустым.")
+    if len(payload.password) > 128:
+        raise HTTPException(status_code=400, detail="Пароль слишком длинный.")
+    if get_user_by_username(db, username) is not None:
+        raise HTTPException(status_code=409, detail="Этот никнейм уже занят.")
+    try:
+        user = create_user(db, username, payload.password)
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Этот никнейм уже занят.")
+    token = issue_token(db, user)
+    return {"token": token, "user": {"id": user.id, "username": user.username}}
+
+
+@app.post("/auth/login")
+def auth_login(payload: AuthCredentials, db: Session = Depends(get_db)) -> dict:
+    username = payload.username.strip()
+    user = get_user_by_username(db, username)
+    if user is None or not verify_password(user, payload.password):
+        raise HTTPException(status_code=401, detail="Неверный никнейм или пароль.")
+    token = issue_token(db, user)
+    return {"token": token, "user": {"id": user.id, "username": user.username}}
+
+
+@app.get("/auth/me")
+def auth_me(
+    authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> dict:
+    user = _auth_user(db, authorization)
+    if user is None:
+        raise HTTPException(status_code=401, detail="Сессия не найдена.")
+    return {"user": {"id": user.id, "username": user.username}}
+
+
+@app.post("/auth/logout")
+def auth_logout(
+    authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> dict:
+    if authorization:
+        token = authorization.strip()
+        if token.lower().startswith("bearer "):
+            token = token[7:].strip()
+        revoke_token(db, token)
+    return {"ok": True}
 
 
 @dataclass
@@ -21,6 +109,7 @@ class ClientSession:
     side: str | None = None
     game_id: str | None = None
     nickname: str = "Игрок"
+    user_id: str | None = None
     queued: bool = False
     queue_role: str | None = None
     settings: dict = field(default_factory=dict)
@@ -35,6 +124,7 @@ class GameRoom:
     initial_state: dict = field(default_factory=dict)
     events: list[dict] = field(default_factory=list)
     replay_saved: bool = False
+    timer_task: asyncio.Task | None = None
 
 
 sessions: dict[int, ClientSession] = {}
@@ -58,8 +148,21 @@ async def health() -> dict:
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket) -> None:
+    token = websocket.query_params.get("token", "")
+    with SessionLocal() as db:
+        user = get_user_by_token(db, token)
+        username = user.username if user is not None else ""
+        user_id = user.id if user is not None else ""
+    if not user_id:
+        await websocket.close(code=4401)
+        return
+
     await websocket.accept()
-    session = ClientSession(websocket=websocket)
+    session = ClientSession(
+        websocket=websocket,
+        nickname=username,
+        user_id=user_id,
+    )
     sessions[id(websocket)] = session
     await _send(session, {"type": "hello"})
 
@@ -118,7 +221,7 @@ async def _handle_create_match(
     nickname: object = None,
 ) -> None:
     """Создатель ждёт в отдельной очереди; его настройки применяются к партии."""
-    if nickname is not None:
+    if nickname is not None and not session.user_id:
         session.nickname = str(nickname)
     normalized = normalize_settings(raw_settings)
     error = settings_error(normalized)
@@ -172,7 +275,7 @@ async def _handle_create_match(
 
 async def _handle_find_match(session: ClientSession, nickname: object = None) -> None:
     """Игрок ищет уже созданный и ожидающий матч."""
-    if nickname is not None:
+    if nickname is not None and not session.user_id:
         session.nickname = str(nickname)
     opponent_to_notify: ClientSession | None = None
     match_pairs: list[tuple[ClientSession, str]] = []
@@ -283,6 +386,22 @@ async def _handle_action_locked(session: ClientSession, message: dict) -> None:
         await _send(session, {"type": "error", "message": "Матч не найден."})
         return
 
+    if room.game.sync_clock():
+        loser = room.game.current_player
+        _record_room_action(
+            room,
+            loser,
+            "timeout",
+            {"type": "action", "action": "timeout"},
+        )
+        payloads = {
+            side: room.game.state_for(side)
+            for side in room.sessions
+        }
+        for side, player in list(room.sessions.items()):
+            await _send(player, {"type": "state", "state": payloads[side]})
+        return
+
     action = message.get("action")
     try:
         if action == "move":
@@ -370,6 +489,7 @@ def _create_match_locked(
     creator.game_id = room_id
     finder.game_id = room_id
     games[room_id] = room
+    room.timer_task = asyncio.create_task(_room_timer_loop(room))
     return room
 
 
@@ -422,6 +542,47 @@ def _persist_replay(room: GameRoom) -> None:
     except Exception:
         # Запись повтора не должна ломать саму партию.
         pass
+
+
+async def _room_timer_loop(room: GameRoom) -> None:
+    try:
+        while True:
+            await asyncio.sleep(0.5)
+            timed_out = False
+            payloads: dict[str, dict] = {}
+            clock_payload: dict = {}
+            async with turn_lock:
+                if games.get(room.room_id) is not room:
+                    return
+                if room.game.game_over:
+                    return
+                timed_out = room.game.sync_clock()
+                if timed_out:
+                    loser = room.game.current_player
+                    _record_room_action(
+                        room,
+                        loser,
+                        "timeout",
+                        {"type": "action", "action": "timeout"},
+                    )
+                    payloads = {
+                        side: room.game.state_for(side)
+                        for side in room.sessions
+                    }
+                else:
+                    clock_payload = room.game.clock_payload()
+
+            if timed_out:
+                for side, player in list(room.sessions.items()):
+                    await _send(player, {"type": "state", "state": payloads[side]})
+                return
+
+            for player in list(room.sessions.values()):
+                await _send(player, {"type": "clock", "clock": clock_payload})
+    except asyncio.CancelledError:
+        return
+    except Exception:
+        return
 
 
 def _detach_from_game_locked(session: ClientSession) -> ClientSession | None:
