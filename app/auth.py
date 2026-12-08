@@ -58,3 +58,8 @@ def revoke_token(db: Session, token: str) -> None:
     if record is not None:
         db.delete(record)
         db.commit()
+
+
+def elo_delta(rating: int, opponent_rating: int, score: float, k_factor: int = 32) -> int:
+    expected = 1.0 / (1.0 + 10.0 ** ((opponent_rating - rating) / 400.0))
+    return round(k_factor * (score - expected))

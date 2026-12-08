@@ -9,11 +9,13 @@ from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .auth import (
     create_user,
+    elo_delta,
     get_user_by_token,
     get_user_by_username,
     issue_token,
@@ -25,6 +27,7 @@ from .db import SessionLocal, get_db, run_migrations
 from .game import Game, GameError, normalize_settings, other_side, settings_error
 from .models import User
 from .replays import get_replay, list_replays, save_replay
+from .version import SERVER_VERSION, version_text, versions_compatible
 
 app = FastAPI(title="Sex3 Poker Dvor Server")
 
@@ -66,7 +69,11 @@ def auth_register(payload: AuthCredentials, db: Session = Depends(get_db)) -> di
         db.rollback()
         raise HTTPException(status_code=409, detail="Этот никнейм уже занят.")
     token = issue_token(db, user)
-    return {"token": token, "user": {"id": user.id, "username": user.username}}
+    return {
+        "token": token,
+        "user": {"id": user.id, "username": user.username, "rating": user.rating},
+        "server_version": SERVER_VERSION,
+    }
 
 
 @app.post("/auth/login")
@@ -76,7 +83,11 @@ def auth_login(payload: AuthCredentials, db: Session = Depends(get_db)) -> dict:
     if user is None or not verify_password(user, payload.password):
         raise HTTPException(status_code=401, detail="Неверный никнейм или пароль.")
     token = issue_token(db, user)
-    return {"token": token, "user": {"id": user.id, "username": user.username}}
+    return {
+        "token": token,
+        "user": {"id": user.id, "username": user.username, "rating": user.rating},
+        "server_version": SERVER_VERSION,
+    }
 
 
 @app.get("/auth/me")
@@ -87,7 +98,10 @@ def auth_me(
     user = _auth_user(db, authorization)
     if user is None:
         raise HTTPException(status_code=401, detail="Сессия не найдена.")
-    return {"user": {"id": user.id, "username": user.username}}
+    return {
+        "user": {"id": user.id, "username": user.username, "rating": user.rating},
+        "server_version": SERVER_VERSION,
+    }
 
 
 @app.post("/auth/logout")
@@ -124,6 +138,7 @@ class GameRoom:
     initial_state: dict = field(default_factory=dict)
     events: list[dict] = field(default_factory=list)
     replay_saved: bool = False
+    ratings_applied: bool = False
     timer_task: asyncio.Task | None = None
 
 
@@ -139,6 +154,7 @@ turn_lock = asyncio.Lock()
 async def health() -> dict:
     return {
         "status": "ok",
+        "version": SERVER_VERSION,
         "creators": len(waiting_creators),
         "finders": len(waiting_finders),
         "queue": len(waiting_creators) + len(waiting_finders),
@@ -146,9 +162,27 @@ async def health() -> dict:
     }
 
 
+@app.get("/leaderboard")
+def leaderboard(db: Session = Depends(get_db)) -> dict:
+    users = db.scalars(
+        select(User).order_by(User.rating.desc(), User.username.asc())
+    ).all()
+    return {
+        "server_version": SERVER_VERSION,
+        "players": [
+            {
+                "username": user.username,
+                "rating": int(user.rating or 1200),
+            }
+            for user in users
+        ],
+    }
+
+
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket) -> None:
     token = websocket.query_params.get("token", "")
+    client_version = websocket.query_params.get("version", "").strip()
     with SessionLocal() as db:
         user = get_user_by_token(db, token)
         username = user.username if user is not None else ""
@@ -158,13 +192,26 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         return
 
     await websocket.accept()
+    if not versions_compatible(SERVER_VERSION, client_version):
+        message = version_text(SERVER_VERSION, client_version)
+        await websocket.send_json(
+            {
+                "type": "version_mismatch",
+                "server_version": SERVER_VERSION,
+                "client_version": client_version,
+                "message": message,
+            }
+        )
+        await websocket.close(code=4402)
+        return
+
     session = ClientSession(
         websocket=websocket,
         nickname=username,
         user_id=user_id,
     )
     sessions[id(websocket)] = session
-    await _send(session, {"type": "hello"})
+    await _send(session, {"type": "hello", "server_version": SERVER_VERSION})
 
     try:
         while True:
@@ -373,7 +420,7 @@ async def _handle_resign(session: ClientSession) -> None:
                 opponent_session,
                 {"type": "state", "state": opponent_state},
             )
-        await _send(session, {"type": "resigned"})
+        await _send(session, {"type": "resigned", "rating": room.game.ratings.get(session.side)})
 
 
 async def _handle_action_locked(session: ClientSession, message: dict) -> None:
@@ -479,9 +526,17 @@ def _create_match_locked(
         creator.side: creator.nickname,
         finder.side: finder.nickname,
     }
+    ratings = {"white": 1200, "black": 1200}
+    with SessionLocal() as db:
+        for side, player in {creator.side: creator, finder.side: finder}.items():
+            if not player.user_id:
+                continue
+            user = db.get(User, player.user_id)
+            if user is not None:
+                ratings[side] = int(user.rating or 1200)
     room = GameRoom(
         room_id=room_id,
-        game=Game(settings=settings, nicknames=nicknames),
+        game=Game(settings=settings, nicknames=nicknames, ratings=ratings),
         sessions={creator.side: creator, finder.side: finder},
         started_at=datetime.now(),
     )
@@ -525,7 +580,50 @@ def _record_room_action(
         "state": room.game.state_for("white"),
     })
     if room.game.game_over:
+        _apply_room_ratings(room)
+        room.events[-1]["state"] = room.game.state_for("white")
         _persist_replay(room)
+
+
+def _apply_room_ratings(room: GameRoom) -> None:
+    if room.ratings_applied or room.game.result is None:
+        return
+    room.ratings_applied = True
+    winner = str(room.game.result.get("winner", ""))
+    if winner not in ("white", "black", "draw"):
+        return
+
+    white_session = room.sessions.get("white")
+    black_session = room.sessions.get("black")
+    if white_session is None or black_session is None:
+        return
+    if not white_session.user_id or not black_session.user_id:
+        return
+    if white_session.user_id == black_session.user_id:
+        return
+
+    with SessionLocal() as db:
+        white_user = db.get(User, white_session.user_id)
+        black_user = db.get(User, black_session.user_id)
+        if white_user is None or black_user is None:
+            return
+        white_rating = int(white_user.rating or 1200)
+        black_rating = int(black_user.rating or 1200)
+
+        if winner == "draw":
+            white_score = black_score = 0.5
+        elif winner == "white":
+            white_score, black_score = 1.0, 0.0
+        else:
+            white_score, black_score = 0.0, 1.0
+
+        new_white = max(100, white_rating + elo_delta(white_rating, black_rating, white_score))
+        new_black = max(100, black_rating + elo_delta(black_rating, white_rating, black_score))
+        white_user.rating = new_white
+        black_user.rating = new_black
+        db.commit()
+        room.game.ratings["white"] = new_white
+        room.game.ratings["black"] = new_black
 
 
 def _persist_replay(room: GameRoom) -> None:

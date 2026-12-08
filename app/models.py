@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from uuid import uuid4
 
-from sqlalchemy import Column, DateTime, ForeignKey, String
+from sqlalchemy import Column, DateTime, ForeignKey, Integer, String
 from sqlalchemy.orm import relationship
 
 from .db import Base
@@ -19,6 +19,7 @@ class User(Base):
     id = Column(String(32), primary_key=True, default=new_id)
     username = Column(String(20), nullable=False, unique=True, index=True)
     password = Column(String(128), nullable=False)
+    rating = Column(Integer, nullable=False, default=1200)
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
 
     tokens = relationship("AuthToken", back_populates="user", cascade="all, delete-orphan")

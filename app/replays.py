@@ -13,7 +13,7 @@ INVALID_FILENAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 def describe_settings(settings: dict) -> str:
     refill = {
-        "immediate": "сразу после ухода фигуры с пустой клетки",
+        "immediate": "после ухода фигуры с пустой клетки",
         "after_three": "после выкладывания третьей общей карты",
     }.get(str(settings.get("refill_mode")), str(settings.get("refill_mode")))
     damage = {
@@ -37,9 +37,20 @@ def describe_settings(settings: dict) -> str:
         f"Поле: {int(settings.get('board_size', 5))}×{int(settings.get('board_size', 5))}.",
         f"Общих ячеек: {int(settings.get('community_slots', 5))}.",
         f"Восполнение пустых клеток: {refill}.",
+        (
+            f"Задержка обновления клетки: {int(settings.get('refill_delay', 1))} ход(ов)."
+            if settings.get("refill_mode") == "immediate"
+            else "Задержка обновления не используется."
+        ),
         f"Нанесение урона: {damage}.",
         f"Карты таро: {'используются' if settings.get('tarot_enabled', True) else 'не используются'}.",
-        f"Вероятности таро (1–5 карт): {settings.get('tarot_probabilities', [30, 10, 3, 0, 0])}.",
+        f"Вероятности таро на старте (1–5 карт): {settings.get('tarot_probabilities', [30, 10, 3, 0, 0])}.",
+        (
+            "Вероятности таро при обновлении после 3 общих карт (1–5 карт): "
+            f"{settings.get('tarot_refill_probabilities', [30, 10, 3, 0, 0])}."
+            if settings.get("refill_mode") == "after_three"
+            else "Вероятности таро при обновлении не используются."
+        ),
         f"Здоровье фигуры: {hp_king_text}.",
         f"Здоровье пушки: {hp_castle_text}.",
         f"Дальность пушки: {cannon_text}.",

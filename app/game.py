@@ -20,6 +20,7 @@ HANDS_PUBLIC = True  # Руки открыты. Логика итоговых к
 # Настройки партии. Новые варианты правил добавляются сюда и в normalize_settings().
 DEFAULT_SETTINGS = {
     "refill_mode": "immediate",
+    "refill_delay": 1,
     "king_hp": 2,
     "castle_hp": 5,
     "damage_mode": "move",
@@ -30,6 +31,7 @@ DEFAULT_SETTINGS = {
     "eliminate_count": 8,
     "protect_count": 8,
     "tarot_probabilities": [30, 10, 3, 0, 0],
+    "tarot_refill_probabilities": [30, 10, 3, 0, 0],
     "clock_start": 900,
     "clock_increment": 10,
     "clock_control_enabled": True,
@@ -112,10 +114,15 @@ def _normalize_clock_int(value: object, default: int, minimum: int, maximum: int
 def normalize_settings(raw: object) -> dict:
     settings = dict(DEFAULT_SETTINGS)
     settings["tarot_probabilities"] = list(DEFAULT_TAROT_PROBABILITIES)
+    settings["tarot_refill_probabilities"] = list(DEFAULT_TAROT_PROBABILITIES)
     if isinstance(raw, dict):
         refill_mode = raw.get("refill_mode")
         if refill_mode in REFILL_MODES:
             settings["refill_mode"] = refill_mode
+        if "refill_delay" in raw:
+            settings["refill_delay"] = _normalize_clock_int(
+                raw["refill_delay"], DEFAULT_SETTINGS["refill_delay"], 1, 10
+            )
         if "king_hp" in raw:
             settings["king_hp"] = _normalize_hp(raw["king_hp"], DEFAULT_SETTINGS["king_hp"])
         if "castle_hp" in raw:
@@ -149,6 +156,12 @@ def normalize_settings(raw: object) -> dict:
             )
         if "tarot_probabilities" in raw:
             settings["tarot_probabilities"] = _normalize_probabilities(raw["tarot_probabilities"])
+        if "tarot_refill_probabilities" in raw:
+            settings["tarot_refill_probabilities"] = _normalize_probabilities(
+                raw["tarot_refill_probabilities"]
+            )
+        else:
+            settings["tarot_refill_probabilities"] = list(settings["tarot_probabilities"])
         if "clock_start" in raw:
             settings["clock_start"] = _normalize_clock_int(
                 raw["clock_start"], DEFAULT_SETTINGS["clock_start"], 60, 3600
@@ -291,15 +304,28 @@ def other_side(side: str) -> str:
 
 
 class Game:
-    def __init__(self, settings: dict | None = None, nicknames: dict | None = None) -> None:
+    def __init__(
+        self,
+        settings: dict | None = None,
+        nicknames: dict | None = None,
+        ratings: dict | None = None,
+    ) -> None:
         self.settings = normalize_settings(settings)
         nick_data = nicknames if isinstance(nicknames, dict) else {}
         self.nicknames = {
             "white": str(nick_data.get("white") or "Игрок"),
             "black": str(nick_data.get("black") or "Игрок"),
         }
+        rating_data = ratings if isinstance(ratings, dict) else {}
+        self.ratings = {
+            "white": int(rating_data.get("white") or 1200),
+            "black": int(rating_data.get("black") or 1200),
+        }
         self.community_slots = int(self.settings["community_slots"])
+        self.refill_delay = int(self.settings["refill_delay"])
+        self.pending_refills: dict[int, int] = {}
         self.tarot_probabilities = list(self.settings["tarot_probabilities"])
+        self.tarot_refill_probabilities = list(self.settings["tarot_refill_probabilities"])
         self.clock_start = int(self.settings["clock_start"])
         self.clock_increment = int(self.settings["clock_increment"])
         self.clock_control_enabled = bool(self.settings["clock_control_enabled"])
@@ -413,6 +439,7 @@ class Game:
             "nicknames": dict(self.nicknames),
             "clock_remaining": dict(self.clock_remaining),
             "clock_move_counts": dict(self.clock_move_counts),
+            "pending_refills": dict(self.pending_refills),
         }
 
     def _restore_initial_state(self) -> None:
@@ -437,6 +464,7 @@ class Game:
         self.clock_remaining = dict(snapshot["clock_remaining"])
         self.clock_move_counts = dict(snapshot["clock_move_counts"])
         self.clock_last_tick = time.monotonic()
+        self.pending_refills = dict(snapshot["pending_refills"])
         empress = snapshot["empress"]
         self.empress = (
             {**empress, "board": list(empress["board"])} if empress is not None else None
@@ -458,6 +486,9 @@ class Game:
             "nickname": self.nicknames.get(side, "Игрок"),
             "opponent_nickname": self.nicknames.get(opponent, "Игрок"),
             "nicknames": dict(self.nicknames),
+            "rating": self.ratings.get(side, 1200),
+            "opponent_rating": self.ratings.get(opponent, 1200),
+            "ratings": dict(self.ratings),
             "hand": [card.to_dict() for card in self.hands[side]],
             "opponent_hand": (
                 [card.to_dict() for card in self.hands[opponent]]
@@ -553,11 +584,13 @@ class Game:
         )
         origin_index = self._cell_index(origin)
         origin_was_empty = self.board[origin_index] is None
+        target_index = self._cell_index(target)
 
+        self.pending_refills.pop(target_index, None)
         self.pieces[piece_id] = target
 
         if self.settings["refill_mode"] == "immediate" and origin_was_empty:
-            self._refill_immediate_cell(origin_index)
+            self.pending_refills[origin_index] = self.refill_delay
 
         if takes_damage:
             self._apply_damage(side, piece_id)
@@ -711,6 +744,7 @@ class Game:
                 raise GameError("Выберите другую клетку.")
             if self._is_occupied(cell, king_id):
                 raise GameError("Клетка занята другой фигурой.")
+            self.pending_refills.pop(self._cell_index(cell), None)
             self.pieces[king_id] = cell
             if (
                 self.settings["damage_mode"] in ("move", "both")
@@ -879,6 +913,7 @@ class Game:
         )
 
     def _refill_field_from_pool(self) -> None:
+        self.pending_refills.clear()
         for index, card in enumerate(self.board):
             if card is not None:
                 if card.kind == "card":
@@ -910,7 +945,9 @@ class Game:
             raise GameError("Неизвестная карта таро.")
         if not self._in_bounds(cell):
             raise GameError("Клетка за пределами поля.")
-        self.board[self._cell_index(cell)] = Card(tarot_id, 0, "t", "tarot")
+        index = self._cell_index(cell)
+        self.pending_refills.pop(index, None)
+        self.board[index] = Card(tarot_id, 0, "t", "tarot")
 
     def use_special(self, side: str, slot: int) -> None:
         self._ensure_turn(side)
@@ -953,9 +990,10 @@ class Game:
             raise GameError("У вас есть доступные ходы.")
 
         opponent = other_side(side)
-        if not self.has_pieces(opponent):
-            self._finish_game()
+        if not self.has_any_action(opponent):
+            self._finish_stalemate_draw(side, opponent)
             return
+        self._tick_pending_refills()
         self._award_clock(side)
         self.current_player = opponent
 
@@ -1009,6 +1047,21 @@ class Game:
         weights = [100 - sum(probabilities)] + probabilities
         return random.choices(range(6), weights=weights)[0]
 
+    def _tick_pending_refills(self) -> None:
+        if not self.pending_refills:
+            return
+        for index in list(self.pending_refills.keys()):
+            cell = (index % self.board_size, index // self.board_size)
+            if self._is_occupied(cell) or self.board[index] is not None:
+                self.pending_refills.pop(index, None)
+                continue
+            remaining = self.pending_refills[index] - 1
+            if remaining <= 0:
+                self.pending_refills.pop(index, None)
+                self._refill_immediate_cell(index)
+            else:
+                self.pending_refills[index] = remaining
+
     def _refill_immediate_cell(self, index: int) -> None:
         current_tarot = self._tarot_on_board()
         chance = 0.0
@@ -1026,7 +1079,7 @@ class Game:
     def _roll_tarot_extra(self, current_tarot: int) -> int:
         if not self.tarot_enabled or current_tarot >= 5:
             return 0
-        probabilities = self.tarot_probabilities
+        probabilities = self.tarot_refill_probabilities
         no_extra = 100 - sum(probabilities[current_tarot:])
         weights = [no_extra] + probabilities[current_tarot:]
         return random.choices(range(len(weights)), weights=weights)[0]
@@ -1118,15 +1171,17 @@ class Game:
             raise GameError("Сейчас не ваш ход.")
 
     def _advance_turn(self) -> None:
+        self._tick_pending_refills()
         self._award_clock(self.current_player)
         if self.all_slots_filled():
             self._finish_game()
             return
 
         next_player = other_side(self.current_player)
+        if not self.has_any_action(next_player) and not self.has_any_action(self.current_player):
+            self._finish_stalemate_draw(self.current_player, next_player)
+            return
         if not self.has_pieces(next_player):
-            if not self.has_pieces(self.current_player):
-                self._finish_game()
             return
 
         self.current_player = next_player
@@ -1187,6 +1242,25 @@ class Game:
                 "cards": black_hand["cards"],
             },
         }
+
+    def _finish_stalemate_draw(self, side: str, opponent: str) -> None:
+        if not self.has_pieces(side) and not self.has_pieces(opponent):
+            note = "Ничья: ни у одного игрока не осталось фигур на поле."
+            reason = "no_pieces"
+        else:
+            note = "Ничья: ни один из игроков не может сделать ход."
+            reason = "no_moves"
+        self._force_draw(reason, note)
+
+    def _force_draw(self, reason: str, note: str) -> None:
+        self._finish_game()
+        if self.result is None:
+            self.result = {}
+        self.result["winner"] = "draw"
+        self.result["reason"] = reason
+        self.result["note"] = note
+        self.result["winner_name"] = ""
+        self.game_over = True
 
     def has_pieces(self, side: str) -> bool:
         return f"{side}_king" in self.pieces or f"{side}_castle" in self.pieces
