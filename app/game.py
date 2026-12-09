@@ -32,9 +32,9 @@ DEFAULT_SETTINGS = {
     "protect_count": 8,
     "tarot_probabilities": [30, 10, 3, 0, 0],
     "tarot_refill_probabilities": [30, 10, 3, 0, 0],
-    "clock_start": 900,
-    "clock_increment": 10,
-    "clock_control_enabled": True,
+    "clock_start": 180,
+    "clock_increment": 20,
+    "clock_control_enabled": False,
     "clock_control_move": 40,
     "clock_control_bonus": 400,
 }
@@ -200,15 +200,15 @@ def settings_error(settings: dict) -> str:
 # Карты таро: (id, вес). Частые карты имеют больший вес, редкие — меньший.
 TAROT_DEFINITIONS = [
     ("tarot_fool", 0.3),
-    ("tarot_magician", 0.0),
+    ("tarot_magician", 3.0),
     ("tarot_high_priestess", 0.1),
     ("tarot_empress", 0.2),
     ("tarot_emperor", 0.1),
     ("tarot_hierophant", 0.1),
     ("tarot_lovers", 0.1),
     ("tarot_chariot", 15.0),
-    ("tarot_justice", 5.0),
-    ("tarot_hermit", 5.0),
+    ("tarot_justice", 3.0),
+    ("tarot_hermit", 4.0),
     ("tarot_wheel", 3.0),
     ("tarot_strength", 5.0),
     ("tarot_hanged_man", 5.0),
@@ -403,8 +403,10 @@ class Game:
         self.game_over = False
         self.result: dict | None = None
         self.fool_active = False
+        self.magician_active = False
         self.justice_active = False
         self.hermit_active = False
+        self.active_tarots: list[str] = []
         self.pending_tarot: dict | None = None
         self.walls: set[tuple[str, int, int]] = set()
         self.empress: dict | None = None
@@ -425,8 +427,10 @@ class Game:
             "current_player": self.current_player,
             "tarot_deck": list(self.tarot_deck),
             "fool_active": self.fool_active,
+            "magician_active": self.magician_active,
             "justice_active": self.justice_active,
             "hermit_active": self.hermit_active,
+            "active_tarots": list(self.active_tarots),
             "walls": set(self.walls),
             "empress": (
                 {
@@ -457,8 +461,10 @@ class Game:
         self.current_player = snapshot["current_player"]
         self.tarot_deck = list(snapshot["tarot_deck"])
         self.fool_active = snapshot["fool_active"]
+        self.magician_active = snapshot.get("magician_active", False)
         self.justice_active = snapshot["justice_active"]
         self.hermit_active = snapshot["hermit_active"]
+        self.active_tarots = list(snapshot.get("active_tarots", []))
         self.walls = set(snapshot["walls"])
         self.nicknames = dict(snapshot["nicknames"])
         self.clock_remaining = dict(snapshot["clock_remaining"])
@@ -515,6 +521,11 @@ class Game:
             "game_over": self.game_over,
             "settings": dict(self.settings),
             "community_auras": sorted(self.community_auras),
+            "active_tarots": list(self.active_tarots),
+            "fool_active": self.fool_active,
+            "magician_active": self.magician_active,
+            "justice_active": self.justice_active,
+            "hermit_active": self.hermit_active,
             "tarot_pending": (
                 dict(self.pending_tarot)
                 if self.pending_tarot and self.pending_tarot.get("side") == side
@@ -653,10 +664,15 @@ class Game:
         self._damage_for_card_action(side, king_cell)
         self._advance_turn()
 
+    def _remember_active_tarot(self, tarot_id: str) -> None:
+        if tarot_id not in self.active_tarots:
+            self.active_tarots.append(tarot_id)
+
     def _apply_tarot_effect(self, side: str, tarot_id: str) -> str:
         effect = tarot_id.removeprefix("tarot_")
         if effect == "fool":
             self.fool_active = True
+            self._remember_active_tarot(tarot_id)
             return "advance"
         if effect == "high_priestess":
             self._refill_field_from_pool()
@@ -686,9 +702,15 @@ class Game:
             return "advance"
         if effect == "justice":
             self.justice_active = True
+            self._remember_active_tarot(tarot_id)
             return "advance"
         if effect == "hermit":
             self.hermit_active = True
+            self._remember_active_tarot(tarot_id)
+            return "advance"
+        if effect == "magician":
+            self.magician_active = True
+            self._remember_active_tarot(tarot_id)
             return "advance"
         if effect == "death":
             opponent = other_side(side)
@@ -724,7 +746,6 @@ class Game:
                 return "advance"
             self.pending_tarot = {"side": side, "effect": effect, "tarot_id": tarot_id}
             return "wait"
-        # The Magician пока без эффекта.
         return "advance"
 
     def apply_tarot_choice(self, side: str, payload: dict) -> None:
@@ -1200,11 +1221,13 @@ class Game:
             white_cards,
             flush_by_color=self.justice_active,
             skip_straight_gap=self.hermit_active,
+            magician_active=self.magician_active,
         )
         black_hand = best_hand(
             black_cards,
             flush_by_color=self.justice_active,
             skip_straight_gap=self.hermit_active,
+            magician_active=self.magician_active,
         )
         comparison = compare_scores(white_hand["score"], black_hand["score"])
         winner = "white" if comparison > 0 else ("black" if comparison < 0 else "draw")

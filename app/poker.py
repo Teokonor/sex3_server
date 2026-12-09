@@ -37,20 +37,33 @@ def best_hand(
     cards: Sequence[Card],
     flush_by_color: bool = False,
     skip_straight_gap: bool = False,
+    magician_active: bool = False,
 ) -> dict:
     cards = list(cards)
-    if len(cards) < 5:
+    minimum = 4 if magician_active else 5
+    if len(cards) < minimum:
         return {"score": [], "name": "Нет комбинации", "cards": cards}
 
     best_score: list[int] | None = None
     best_cards: list[Card] = []
-    for combo in combinations(cards, 5):
-        score = _score_five(combo, flush_by_color, skip_straight_gap)
-        if best_score is None or compare_scores(score, best_score) > 0:
-            best_score = score
-            best_cards = list(combo)
 
-    assert best_score is not None
+    if magician_active:
+        for combo in combinations(cards, 4):
+            score = _score_four(combo, flush_by_color, skip_straight_gap)
+            if score and (best_score is None or compare_scores(score, best_score) > 0):
+                best_score = score
+                best_cards = list(combo)
+
+    if len(cards) >= 5:
+        for combo in combinations(cards, 5):
+            score = _score_five(combo, flush_by_color, skip_straight_gap)
+            if best_score is None or compare_scores(score, best_score) > 0:
+                best_score = score
+                best_cards = list(combo)
+
+    if best_score is None:
+        return {"score": [], "name": "Нет комбинации", "cards": cards}
+
     return {
         "score": best_score,
         "name": _hand_name(best_score),
@@ -113,6 +126,42 @@ def _hand_name(score: Sequence[int]) -> str:
     if score[0] == 8 and score[1] == 14:
         return "Роял-флеш"
     return HAND_NAMES[score[0]]
+
+
+def _score_four(
+    cards: Sequence[Card],
+    flush_by_color: bool = False,
+    skip_straight_gap: bool = False,
+) -> list[int]:
+    """Оценка 4 карт для эффекта The Magician.
+
+    Учитываются только стрит, флеш, стрит-флеш и роял-флеш.
+    """
+    ranks = sorted((card.rank for card in cards), reverse=True)
+    suits = [card.suit for card in cards]
+
+    if flush_by_color:
+        flush = len({suit in ("h", "d") for suit in suits}) == 1
+    else:
+        flush = len(set(suits)) == 1
+    unique_ranks = sorted(set(ranks), reverse=True)
+
+    straight_high = 0
+    if len(unique_ranks) == 4:
+        if unique_ranks[0] - unique_ranks[3] == 3:
+            straight_high = unique_ranks[0]
+        elif unique_ranks == [14, 4, 3, 2]:
+            straight_high = 4
+        elif skip_straight_gap and unique_ranks[0] - unique_ranks[3] == 4:
+            straight_high = unique_ranks[0]
+
+    if straight_high and flush:
+        return [8, straight_high]
+    if flush:
+        return [5, *ranks]
+    if straight_high:
+        return [4, straight_high]
+    return []
 
 
 def _score_five(

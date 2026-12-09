@@ -28,26 +28,26 @@ curl http://SERVER_IP:3322/health
 Ожидаемый ответ:
 
 ```json
-{"status":"ok","version":"0.1","queue":0,"games":0}
+{"status":"ok","version":"0.2","queue":0,"games":0}
 ```
 
 WebSocket для клиентов:
 
 ```text
-ws://SERVER_IP:3322/ws?token=TOKEN&version=0.1.0
+ws://SERVER_IP:3322/ws?token=TOKEN&version=0.2.0
 ```
 
 ### Версионирование
 
 Сервер хранит версию в формате `0.x` в `app/version.py` (`SERVER_VERSION`).
-Текущая версия — `0.1`. Клиент передаёт свою версию в параметре `version` при подключении
+Текущая версия — `0.2`. Клиент передаёт свою версию в параметре `version` при подключении
 к WebSocket.
 
 Если основные и минорные части версий не совпадают, сервер отправляет сообщение
 `version_mismatch` и закрывает соединение:
 
 ```text
-Версия сервера 0.1, версия клиента 0.0.0, невозможно подключиться.
+Версия сервера 0.2, версия клиента 0.1.0, невозможно подключиться.
 ```
 
 Версия сервера также возвращается в `/health` и в ответах `/auth/register`,
@@ -218,7 +218,7 @@ ws://host:3322/ws?token=<token>
 `GET /leaderboard` возвращает игроков текущего сервера по убыванию рейтинга:
 
 ```json
-{"server_version":"0.1","players":[{"username":"Alice","rating":1216}]}
+{"server_version":"0.2","players":[{"username":"Alice","rating":1216}]}
 ```
 
 ### Настройки партии
@@ -246,7 +246,7 @@ ws://host:3322/ws?token=<token>
 - `tarot_enabled` — использовать ли карты таро (по умолчанию `true`). Если `false`,
   колода таро не создаётся и карты таро не появляются на поле.
 - `board_size` — размер поля: `5`, `6` или `7` (по умолчанию 5).
-- `community_slots` — количество общих ячеек: `5`, `6` или `7` (по умолчанию 5).
+- `community_slots` — размер стола: `5`, `6` или `7` (по умолчанию 5).
   Итоговая комбинация всё равно собирается из 5 лучших карт.
 - `cannon_range` — дальность пушки: `2` или `3` (по умолчанию 2). В режиме 2×2 пушка
   стоит в углу защищённого квадрата, стреляет по диагонали и может поворачиваться.
@@ -258,9 +258,9 @@ ws://host:3322/ws?token=<token>
 - `tarot_refill_probabilities` — отдельный список из 5 вероятностей для обновления клеток
   в режиме `after_three` (после третьей общей карты). Формат такой же, как у
   `tarot_probabilities`. По умолчанию совпадает со стартовыми вероятностями.
-- `clock_start` — стартовое время в секундах, по умолчанию 900.
-- `clock_increment` — добавка за ход в секундах, по умолчанию 10.
-- `clock_control_enabled` — включён ли контрольный ход.
+- `clock_start` — стартовое время в секундах, по умолчанию 180.
+- `clock_increment` — добавка за ход в секундах, по умолчанию 20.
+- `clock_control_enabled` — включён ли контрольный ход, по умолчанию `false`.
 - `clock_control_move` — номер контрольного хода, по умолчанию 40.
 - `clock_control_bonus` — прибавка за контрольный ход в секундах, по умолчанию 400.
   Время идёт по серверу; при нуле игрок сразу проигрывает (`reason = "timeout"`).
@@ -305,12 +305,20 @@ ws://host:3322/ws?token=<token>
 Карта таро под фигурой применяется действием `collect`: эффект срабатывает сразу или
 запрашивает цель через `action: tarot_choice`. Карты таро выпадают с заменой, поэтому
 одна и та же карта может появиться несколько раз. Веса заданы в `TAROT_DEFINITIONS`
-и в сумме дают 100%. The Magician пока имеет нулевой шанс.
+и в сумме дают 100%.
 
-Реализованы эффекты: The Fool, The High Priestess, The Empress, The Emperor,
-The Hierophant, The Lovers, The Chariot, Justice, The Hermit, Wheel of Fortune,
-Strength, The Hanged Man, Death, Temperance, The Devil, The Tower, The Star,
-The Moon, The Sun, Judgement, The World.
+Карты с долгосрочным эффектом (The Fool, The Magician, Justice, The Hermit) остаются
+активными до конца партии и передаются в `state.active_tarots` списком id. Клиент
+показывает их рядом с общими картами.
+
+The Magician разрешает собирать стрит и флеш из 4 карт вместо 5. Это также относится
+к стрит-флешу и роял-флешу. Шанс карты — 3%. Для баланса шанс Justice уменьшен до 3%,
+а The Hermit — до 4%.
+
+Реализованы эффекты: The Fool, The Magician, The High Priestess, The Empress,
+The Emperor, The Hierophant, The Lovers, The Chariot, Justice, The Hermit,
+Wheel of Fortune, Strength, The Hanged Man, Death, Temperance, The Devil,
+The Tower, The Star, The Moon, The Sun, Judgement, The World.
 
 The Empress запускает партию в крестики-нолики: X получает применивший карту и ходит
 первым, результат мини-игры становится итогом основной игры. The Tower создаёт стенку

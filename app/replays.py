@@ -35,7 +35,7 @@ def describe_settings(settings: dict) -> str:
         "ПРАВИЛА ЭТОЙ ПАРТИИ",
         "",
         f"Поле: {int(settings.get('board_size', 5))}×{int(settings.get('board_size', 5))}.",
-        f"Общих ячеек: {int(settings.get('community_slots', 5))}.",
+        f"Размер стола: {int(settings.get('community_slots', 5))}.",
         f"Восполнение пустых клеток: {refill}.",
         (
             f"Задержка обновления клетки: {int(settings.get('refill_delay', 1))} ход(ов)."
