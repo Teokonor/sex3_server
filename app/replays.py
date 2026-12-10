@@ -31,6 +31,26 @@ def describe_settings(settings: dict) -> str:
     else:
         cannon_text = "2×2, пушка в углу, с поворотом"
 
+    tarot_lines: list[str] = []
+    if settings.get("tarot_spawn_mode") == "per_cell":
+        tarot_lines.append(
+            "Таро: по клеткам, "
+            f"шанс {int(settings.get('tarot_cell_probability', 30))}% на каждую клетку."
+        )
+    else:
+        tarot_lines.append(
+            "Вероятности таро на старте (1–5 карт): "
+            f"{settings.get('tarot_probabilities', [30, 10, 3, 0, 0])}."
+        )
+        tarot_lines.append(
+            (
+                "Вероятности таро при обновлении после 3 общих карт (1–5 карт): "
+                f"{settings.get('tarot_refill_probabilities', [30, 10, 3, 0, 0])}."
+                if settings.get("refill_mode") == "after_three"
+                else "Вероятности таро при обновлении не используются."
+            )
+        )
+
     lines = [
         "ПРАВИЛА ЭТОЙ ПАРТИИ",
         "",
@@ -44,13 +64,7 @@ def describe_settings(settings: dict) -> str:
         ),
         f"Нанесение урона: {damage}.",
         f"Карты таро: {'используются' if settings.get('tarot_enabled', True) else 'не используются'}.",
-        f"Вероятности таро на старте (1–5 карт): {settings.get('tarot_probabilities', [30, 10, 3, 0, 0])}.",
-        (
-            "Вероятности таро при обновлении после 3 общих карт (1–5 карт): "
-            f"{settings.get('tarot_refill_probabilities', [30, 10, 3, 0, 0])}."
-            if settings.get("refill_mode") == "after_three"
-            else "Вероятности таро при обновлении не используются."
-        ),
+        *tarot_lines,
         f"Здоровье фигуры: {hp_king_text}.",
         f"Здоровье пушки: {hp_castle_text}.",
         f"Дальность пушки: {cannon_text}.",

@@ -624,6 +624,10 @@ def _apply_room_ratings(room: GameRoom) -> None:
         db.commit()
         room.game.ratings["white"] = new_white
         room.game.ratings["black"] = new_black
+        room.game.rating_changes = {
+            "white": new_white - white_rating,
+            "black": new_black - black_rating,
+        }
 
 
 def _persist_replay(room: GameRoom) -> None:

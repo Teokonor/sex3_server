@@ -32,14 +32,17 @@ DEFAULT_SETTINGS = {
     "protect_count": 8,
     "tarot_probabilities": [30, 10, 3, 0, 0],
     "tarot_refill_probabilities": [30, 10, 3, 0, 0],
+    "tarot_spawn_mode": "count",
+    "tarot_cell_probability": 30,
     "clock_start": 180,
-    "clock_increment": 20,
+    "clock_increment": 10,
     "clock_control_enabled": False,
     "clock_control_move": 40,
     "clock_control_bonus": 400,
 }
 REFILL_MODES = ("immediate", "after_three")
 DAMAGE_MODES = ("move", "action", "both")
+TAROT_SPAWN_MODES = ("count", "per_cell")
 HP_MIN = 1
 HP_MAX_CHOICE = 10
 COMMUNITY_SLOTS_OPTIONS = (5, 6, 7)
@@ -162,6 +165,16 @@ def normalize_settings(raw: object) -> dict:
             )
         else:
             settings["tarot_refill_probabilities"] = list(settings["tarot_probabilities"])
+        spawn_mode = raw.get("tarot_spawn_mode")
+        if spawn_mode in TAROT_SPAWN_MODES:
+            settings["tarot_spawn_mode"] = spawn_mode
+        if "tarot_cell_probability" in raw:
+            settings["tarot_cell_probability"] = _normalize_clock_int(
+                raw["tarot_cell_probability"],
+                DEFAULT_SETTINGS["tarot_cell_probability"],
+                0,
+                100,
+            )
         if "clock_start" in raw:
             settings["clock_start"] = _normalize_clock_int(
                 raw["clock_start"], DEFAULT_SETTINGS["clock_start"], 60, 3600
@@ -321,11 +334,14 @@ class Game:
             "white": int(rating_data.get("white") or 1200),
             "black": int(rating_data.get("black") or 1200),
         }
+        self.rating_changes = {"white": 0, "black": 0}
         self.community_slots = int(self.settings["community_slots"])
         self.refill_delay = int(self.settings["refill_delay"])
         self.pending_refills: dict[int, int] = {}
         self.tarot_probabilities = list(self.settings["tarot_probabilities"])
         self.tarot_refill_probabilities = list(self.settings["tarot_refill_probabilities"])
+        self.tarot_spawn_mode = str(self.settings["tarot_spawn_mode"])
+        self.tarot_cell_probability = int(self.settings["tarot_cell_probability"])
         self.clock_start = int(self.settings["clock_start"])
         self.clock_increment = int(self.settings["clock_increment"])
         self.clock_control_enabled = bool(self.settings["clock_control_enabled"])
@@ -371,12 +387,20 @@ class Game:
             if (index % self.board_size, index // self.board_size) not in starting_cells
         ]
 
-        tarot_count = self._roll_initial_tarot_count() if self.tarot_enabled else 0
-        tarot_cells = random.sample(available_cells, tarot_count)
-        for cell in tarot_cells:
-            card = self._draw_tarot_card()
-            if card is not None:
-                self.board[self._cell_index(cell)] = card
+        if self.tarot_enabled and self.tarot_spawn_mode == "per_cell":
+            chance = self.tarot_cell_probability / 100.0
+            for cell in available_cells:
+                if random.random() < chance:
+                    card = self._draw_tarot_card()
+                    if card is not None:
+                        self.board[self._cell_index(cell)] = card
+        else:
+            tarot_count = self._roll_initial_tarot_count() if self.tarot_enabled else 0
+            tarot_cells = random.sample(available_cells, tarot_count)
+            for cell in tarot_cells:
+                card = self._draw_tarot_card()
+                if card is not None:
+                    self.board[self._cell_index(cell)] = card
 
         for cell in available_cells:
             index = self._cell_index(cell)
@@ -495,6 +519,7 @@ class Game:
             "rating": self.ratings.get(side, 1200),
             "opponent_rating": self.ratings.get(opponent, 1200),
             "ratings": dict(self.ratings),
+            "rating_changes": dict(self.rating_changes),
             "hand": [card.to_dict() for card in self.hands[side]],
             "opponent_hand": (
                 [card.to_dict() for card in self.hands[opponent]]
@@ -1035,6 +1060,20 @@ class Game:
             and (index % self.board_size, index // self.board_size) not in occupied
         ]
 
+        if self.tarot_enabled and self.tarot_spawn_mode == "per_cell":
+            chance = self.tarot_cell_probability / 100.0
+            for cell in empty_cells:
+                index = self._cell_index(cell)
+                if random.random() < chance:
+                    card = self._draw_tarot_card()
+                    if card is not None:
+                        self.board[index] = card
+                        continue
+                card = self._draw_main_card()
+                if card is not None:
+                    self.board[index] = card
+            return
+
         current_tarot = self._tarot_on_board()
         extra_tarot = self._roll_tarot_extra(current_tarot)
         tarot_cells = random.sample(empty_cells, min(extra_tarot, len(empty_cells)))
@@ -1084,10 +1123,14 @@ class Game:
                 self.pending_refills[index] = remaining
 
     def _refill_immediate_cell(self, index: int) -> None:
-        current_tarot = self._tarot_on_board()
         chance = 0.0
-        if self.tarot_enabled and current_tarot < 5:
-            chance = sum(self.tarot_probabilities[current_tarot:]) / 100.0
+        if self.tarot_enabled:
+            if self.tarot_spawn_mode == "per_cell":
+                chance = self.tarot_cell_probability / 100.0
+            else:
+                current_tarot = self._tarot_on_board()
+                if current_tarot < 5:
+                    chance = sum(self.tarot_probabilities[current_tarot:]) / 100.0
         if random.random() < chance:
             card = self._draw_tarot_card()
             if card is not None:
