@@ -459,8 +459,7 @@ async def _handle_action_locked(session: ClientSession, message: dict) -> None:
             target = (int(target_raw[0]), int(target_raw[1]))
             room.game.move(session.side, piece, target)
         elif action == "special":
-            slot = int(message.get("slot", -1))
-            room.game.use_special(session.side, slot)
+            room.game.use_special(session.side, message)
         elif action == "tarot_choice":
             room.game.apply_tarot_choice(session.side, message)
         elif action == "tic_tac_toe":

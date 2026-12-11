@@ -411,6 +411,7 @@ class Game:
 
         self.community: list[Card | None] = [None] * self.community_slots
         self.community_auras: set[int] = set()
+        self.board_auras: set[int] = set()
 
         self.pieces: dict[str, tuple[int, int]] = {
             "white_king": (1, n - 1),
@@ -444,6 +445,7 @@ class Game:
             "board": list(self.board),
             "community": list(self.community),
             "community_auras": set(self.community_auras),
+            "board_auras": set(self.board_auras),
             "pieces": dict(self.pieces),
             "king_hp": dict(self.king_hp),
             "castle_hp": dict(self.castle_hp),
@@ -478,6 +480,7 @@ class Game:
         self.board = list(snapshot["board"])
         self.community = list(snapshot["community"])
         self.community_auras = set(snapshot["community_auras"])
+        self.board_auras = set(snapshot.get("board_auras", set()))
         self.pieces = dict(snapshot["pieces"])
         self.king_hp = dict(snapshot["king_hp"])
         self.castle_hp = dict(snapshot["castle_hp"])
@@ -546,6 +549,7 @@ class Game:
             "game_over": self.game_over,
             "settings": dict(self.settings),
             "community_auras": sorted(self.community_auras),
+            "board_auras": sorted(self.board_auras),
             "active_tarots": list(self.active_tarots),
             "fool_active": self.fool_active,
             "magician_active": self.magician_active,
@@ -666,6 +670,7 @@ class Game:
         if card.kind == "tarot":
             # Таро применяется сразу или запрашивает цель у игрока.
             self.board[board_index] = None
+            self.board_auras.discard(board_index)
             self._damage_for_card_action(side, king_cell)
             outcome = self._apply_tarot_effect(side, card.id)
             if outcome == "advance":
@@ -684,6 +689,7 @@ class Game:
 
         self.community[slot_index] = card
         self.board[board_index] = None
+        self.board_auras.discard(board_index)
         self.community_auras.discard(slot_index)
         self._maybe_refill_after_three()
         self._damage_for_card_action(side, king_cell)
@@ -808,6 +814,7 @@ class Game:
             if board_card is None or board_card.kind != "card":
                 raise GameError("На выбранной клетке нет обычной карты.")
             self.board[index] = hand[hand_index]
+            self.board_auras.discard(index)
             hand[hand_index] = board_card
         elif effect in ("strength", "hanged_man"):
             delta = 1 if effect == "strength" else -1
@@ -960,6 +967,7 @@ class Game:
 
     def _refill_field_from_pool(self) -> None:
         self.pending_refills.clear()
+        self.board_auras.clear()
         for index, card in enumerate(self.board):
             if card is not None:
                 if card.kind == "card":
@@ -993,9 +1001,10 @@ class Game:
             raise GameError("Клетка за пределами поля.")
         index = self._cell_index(cell)
         self.pending_refills.pop(index, None)
+        self.board_auras.discard(index)
         self.board[index] = Card(tarot_id, 0, "t", "tarot")
 
-    def use_special(self, side: str, slot: int) -> None:
+    def use_special(self, side: str, payload: dict) -> None:
         self._ensure_turn(side)
         king_id = f"{side}_king"
         if king_id not in self.pieces:
@@ -1006,29 +1015,89 @@ class Game:
         source_card = self.board[source_index]
         if source_card is None or source_card.kind not in ("eliminate", "protect"):
             raise GameError("Под фигурой нет особой карты.")
-        if slot < 0 or slot >= len(self.community):
-            raise GameError("Некорректная общая ячейка.")
 
-        target_card = self.community[slot]
-        if target_card is None:
-            raise GameError("В выбранной общей ячейке нет карты.")
+        has_slot = "slot" in payload
+        has_cell = "cell" in payload
+        has_random = payload.get("random_field") is True
+        if sum((has_slot, has_cell, has_random)) != 1:
+            raise GameError("Выберите одно действие особой карты.")
 
-        if source_card.kind == "protect":
-            if slot in self.community_auras:
-                raise GameError("Эта карта уже защищена.")
-            self.community_auras.add(slot)
-        elif source_card.kind == "eliminate":
-            if slot in self.community_auras:
-                self.community_auras.remove(slot)
+        if has_random:
+            if source_card.kind != "eliminate":
+                raise GameError("Случайное удаление доступно только карте ликвидации.")
+            self._eliminate_random_field(source_index)
+        elif has_cell:
+            cell_raw = payload.get("cell")
+            if not isinstance(cell_raw, list) or len(cell_raw) != 2:
+                raise GameError("Некорректная клетка поля.")
+            cell = (int(cell_raw[0]), int(cell_raw[1]))
+            if not self._in_bounds(cell):
+                raise GameError("Клетка за пределами поля.")
+            index = self._cell_index(cell)
+            if index == source_index:
+                raise GameError("Нельзя выбрать карту под своей фигурой.")
+            target_card = self.board[index]
+            if target_card is None:
+                raise GameError("На выбранной клетке нет карты.")
+
+            if source_card.kind == "protect":
+                if index in self.board_auras:
+                    raise GameError("Эта карта уже защищена.")
+                self.board_auras.add(index)
             else:
-                self.discard.append(target_card)
-                self.community[slot] = None
-                self.community_auras.discard(slot)
+                if index not in self.board_auras:
+                    raise GameError(
+                        "Можно снять щит с карты на поле. Незащищённую карту "
+                        "на поле можно удалить только случайным выбором."
+                    )
+                self.board_auras.remove(index)
+        else:
+            slot_raw = payload.get("slot")
+            try:
+                slot = int(slot_raw)
+            except (TypeError, ValueError):
+                raise GameError("Некорректная общая ячейка.")
+            if slot < 0 or slot >= len(self.community):
+                raise GameError("Некорректная общая ячейка.")
+
+            target_card = self.community[slot]
+            if target_card is None:
+                raise GameError("В выбранной общей ячейке нет карты.")
+
+            if source_card.kind == "protect":
+                if slot in self.community_auras:
+                    raise GameError("Эта карта уже защищена.")
+                self.community_auras.add(slot)
+            else:
+                if slot in self.community_auras:
+                    self.community_auras.remove(slot)
+                else:
+                    self.discard.append(target_card)
+                    self.community[slot] = None
+                    self.community_auras.discard(slot)
 
         self.discard.append(source_card)
         self.board[source_index] = None
+        self.board_auras.discard(source_index)
         self._damage_for_card_action(side, source_cell)
         self._advance_turn()
+
+    def _eliminate_random_field(self, source_index: int) -> None:
+        candidates = [
+            index
+            for index, card in enumerate(self.board)
+            if card is not None and index != source_index and index not in self.board_auras
+        ]
+        if not candidates:
+            raise GameError("На поле нет карт без щита.")
+        random.shuffle(candidates)
+        for index in candidates[:3]:
+            card = self.board[index]
+            if card is None:
+                continue
+            self.discard.append(card)
+            self.board[index] = None
+            self.board_auras.discard(index)
 
     def skip(self, side: str) -> None:
         self._ensure_turn(side)
@@ -1064,6 +1133,7 @@ class Game:
             chance = self.tarot_cell_probability / 100.0
             for cell in empty_cells:
                 index = self._cell_index(cell)
+                self.board_auras.discard(index)
                 if random.random() < chance:
                     card = self._draw_tarot_card()
                     if card is not None:
@@ -1082,7 +1152,9 @@ class Game:
             card = self._draw_tarot_card()
             if card is None:
                 break
-            self.board[self._cell_index(cell)] = card
+            index = self._cell_index(cell)
+            self.board_auras.discard(index)
+            self.board[index] = card
             placed_tarot.add(cell)
 
         for cell in empty_cells:
@@ -1091,7 +1163,9 @@ class Game:
             card = self._draw_main_card()
             if card is None:
                 break
-            self.board[self._cell_index(cell)] = card
+            index = self._cell_index(cell)
+            self.board_auras.discard(index)
+            self.board[index] = card
 
     def _draw_main_card(self) -> Card | None:
         if not self.deck and self.discard:
@@ -1131,6 +1205,7 @@ class Game:
                 current_tarot = self._tarot_on_board()
                 if current_tarot < 5:
                     chance = sum(self.tarot_probabilities[current_tarot:]) / 100.0
+        self.board_auras.discard(index)
         if random.random() < chance:
             card = self._draw_tarot_card()
             if card is not None:
