@@ -237,6 +237,17 @@ TAROT_DEFINITIONS = [
 ]
 TAROT_WEIGHTS = dict(TAROT_DEFINITIONS)
 
+# Карты, которые могут появиться на поле только один раз за партию.
+UNIQUE_TAROT_IDS = {
+    "tarot_fool",
+    "tarot_magician",
+    "tarot_empress",
+    "tarot_emperor",
+    "tarot_justice",
+    "tarot_hermit",
+    "tarot_judgement",
+}
+
 
 SUITS = ("c", "d", "h", "s")
 SUIT_FILE = {
@@ -375,6 +386,7 @@ class Game:
         random.shuffle(self.deck)
 
         self.tarot_deck = build_tarot_deck() if self.tarot_enabled else []
+        self.used_unique_tarots: set[str] = set()
         self.board: list[Card | None] = [None] * (self.board_size * self.board_size)
         n = self.board_size
         starting_cells = {
@@ -452,6 +464,7 @@ class Game:
             "castle_directions": dict(self.castle_directions),
             "current_player": self.current_player,
             "tarot_deck": list(self.tarot_deck),
+            "used_unique_tarots": set(self.used_unique_tarots),
             "fool_active": self.fool_active,
             "magician_active": self.magician_active,
             "justice_active": self.justice_active,
@@ -487,6 +500,7 @@ class Game:
         self.castle_directions = dict(snapshot["castle_directions"])
         self.current_player = snapshot["current_player"]
         self.tarot_deck = list(snapshot["tarot_deck"])
+        self.used_unique_tarots = set(snapshot.get("used_unique_tarots", set()))
         self.fool_active = snapshot["fool_active"]
         self.magician_active = snapshot.get("magician_active", False)
         self.justice_active = snapshot["justice_active"]
@@ -880,6 +894,7 @@ class Game:
                 rank,
                 suit,
             )
+            self._maybe_refill_after_three()
         elif effect == "tower":
             point_raw = payload.get("point")
             if not isinstance(point_raw, list) or len(point_raw) != 2:
@@ -1003,6 +1018,8 @@ class Game:
         self.pending_refills.pop(index, None)
         self.board_auras.discard(index)
         self.board[index] = Card(tarot_id, 0, "t", "tarot")
+        if tarot_id in UNIQUE_TAROT_IDS:
+            self.used_unique_tarots.add(tarot_id)
 
     def use_special(self, side: str, payload: dict) -> None:
         self._ensure_turn(side)
@@ -1083,13 +1100,21 @@ class Game:
         self._advance_turn()
 
     def _eliminate_random_field(self, source_index: int) -> None:
+        occupied_indexes = {
+            self._cell_index(cell) for cell in self.pieces.values()
+        }
         candidates = [
             index
             for index, card in enumerate(self.board)
-            if card is not None and index != source_index and index not in self.board_auras
+            if (
+                card is not None
+                and index != source_index
+                and index not in self.board_auras
+                and index not in occupied_indexes
+            )
         ]
         if not candidates:
-            raise GameError("На поле нет карт без щита.")
+            raise GameError("На поле нет доступных карт без щита.")
         random.shuffle(candidates)
         for index in candidates[:3]:
             card = self.board[index]
@@ -1098,6 +1123,9 @@ class Game:
             self.discard.append(card)
             self.board[index] = None
             self.board_auras.discard(index)
+            self.pending_refills.pop(index, None)
+            if self.settings["refill_mode"] == "immediate":
+                self.pending_refills[index] = self.refill_delay
 
     def skip(self, side: str) -> None:
         self._ensure_turn(side)
@@ -1226,10 +1254,18 @@ class Game:
     def _draw_tarot_card(self) -> Card | None:
         if not self.tarot_deck:
             return None
-        weights = [TAROT_WEIGHTS.get(card.id, 0.0) for card in self.tarot_deck]
+        weights = []
+        for card in self.tarot_deck:
+            if card.id in UNIQUE_TAROT_IDS and card.id in self.used_unique_tarots:
+                weights.append(0.0)
+            else:
+                weights.append(TAROT_WEIGHTS.get(card.id, 0.0))
         if not any(weights):
             return None
-        return random.choices(self.tarot_deck, weights=weights, k=1)[0]
+        card = random.choices(self.tarot_deck, weights=weights, k=1)[0]
+        if card.id in UNIQUE_TAROT_IDS:
+            self.used_unique_tarots.add(card.id)
+        return card
 
     def _tarot_on_board(self) -> int:
         return sum(1 for card in self.board if card is not None and card.kind == "tarot")
