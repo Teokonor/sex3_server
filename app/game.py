@@ -286,12 +286,7 @@ BISHOP_DIRECTIONS = [(1, 1), (1, -1), (-1, 1), (-1, -1)]
 QUEEN_DIRECTIONS = ROOK_DIRECTIONS + BISHOP_DIRECTIONS
 
 CASTLE_DIRECTION_ORDER = ["ne", "se", "sw", "nw"]
-WALL_DIRECTIONS = {
-    "left": (-1, 0),
-    "right": (1, 0),
-    "up": (0, -1),
-    "down": (0, 1),
-}
+WALL_ORIENTATIONS = ("vertical", "horizontal")
 CASTLE_DIRECTION_CELLS = {
     "ne": (1, -1),
     "se": (1, 1),
@@ -636,15 +631,11 @@ class Game:
             self.settings["damage_mode"] in ("move", "both")
             and target in self.protected_cells(other_side(side))
         )
-        origin_index = self._cell_index(origin)
-        origin_was_empty = self.board[origin_index] is None
         target_index = self._cell_index(target)
 
         self.pending_refills.pop(target_index, None)
         self.pieces[piece_id] = target
-
-        if self.settings["refill_mode"] == "immediate" and origin_was_empty:
-            self.pending_refills[origin_index] = self.refill_delay
+        self._schedule_refill_for_vacated_cell(origin)
 
         if takes_damage:
             self._apply_damage(side, piece_id)
@@ -812,6 +803,7 @@ class Game:
                 raise GameError("Клетка занята другой фигурой.")
             self.pending_refills.pop(self._cell_index(cell), None)
             self.pieces[king_id] = cell
+            self._schedule_refill_for_vacated_cell(origin)
             if (
                 self.settings["damage_mode"] in ("move", "both")
                 and cell in self.protected_cells(other_side(side))
@@ -900,7 +892,8 @@ class Game:
             if not isinstance(point_raw, list) or len(point_raw) != 2:
                 raise GameError("Некорректная точка стенки.")
             point = (int(point_raw[0]), int(point_raw[1]))
-            self._place_wall(point, str(payload.get("direction", "")))
+            orientation = str(payload.get("orientation", "vertical"))
+            self._place_wall(point, orientation)
         else:
             raise GameError("Неизвестный эффект таро.")
 
@@ -1209,6 +1202,13 @@ class Game:
         weights = [100 - sum(probabilities)] + probabilities
         return random.choices(range(6), weights=weights)[0]
 
+    def _schedule_refill_for_vacated_cell(self, cell: tuple[int, int]) -> None:
+        if self.settings["refill_mode"] != "immediate":
+            return
+        index = self._cell_index(cell)
+        if self.board[index] is None:
+            self.pending_refills[index] = self.refill_delay
+
     def _tick_pending_refills(self) -> None:
         if not self.pending_refills:
             return
@@ -1461,19 +1461,22 @@ class Game:
                     target = (castle_cell[0] + dx, castle_cell[1] + dy)
                     if self._in_bounds(target):
                         cells.add(target)
-            return cells
+        else:
+            for dx in range(self.cannon_range):
+                for dy in range(self.cannon_range):
+                    if dx == 0 and dy == 0:
+                        continue
+                    target = (
+                        castle_cell[0] + direction[0] * dx,
+                        castle_cell[1] + direction[1] * dy,
+                    )
+                    if self._in_bounds(target):
+                        cells.add(target)
 
-        for dx in range(self.cannon_range):
-            for dy in range(self.cannon_range):
-                if dx == 0 and dy == 0:
-                    continue
-                target = (
-                    castle_cell[0] + direction[0] * dx,
-                    castle_cell[1] + direction[1] * dy,
-                )
-                if self._in_bounds(target):
-                    cells.add(target)
-        return cells
+        return {
+            cell for cell in cells
+            if self._wall_path_clear(castle_cell, cell)
+        }
 
     def movement_mode(self, piece_id: str) -> str:
         card = self.card_under_piece(piece_id)
@@ -1486,32 +1489,18 @@ class Game:
             14: "queen",
         }.get(card.rank, "adjacent")
 
-    def _place_wall(self, point: tuple[int, int], direction: str) -> None:
-        if direction not in WALL_DIRECTIONS:
-            raise GameError("Некорректное направление стенки.")
+    def _place_wall(self, point: tuple[int, int], orientation: str) -> None:
+        if orientation not in WALL_ORIENTATIONS:
+            raise GameError("Некорректная ориентация стенки.")
         gx, gy = point
         n = self.board_size
-        if not (0 <= gx <= n and 0 <= gy <= n):
-            raise GameError("Точка стенки за пределами поля.")
-        dx, dy = WALL_DIRECTIONS[direction]
-        if dy == 0 and (gy == 0 or gy == n):
-            raise GameError("Нельзя строить стенку вдоль края поля.")
-        if dx == 0 and (gx == 0 or gx == n):
-            raise GameError("Нельзя строить стенку вдоль края поля.")
+        if not (1 <= gx <= n - 1 and 1 <= gy <= n - 1):
+            raise GameError("Центр стенки должен быть внутри поля.")
 
-        segments: list[tuple[str, int, int]] = []
-        cx, cy = gx, gy
-        for _ in range(2):
-            nx, ny = cx + dx, cy + dy
-            if not (0 <= nx <= n and 0 <= ny <= n):
-                break
-            if dy == 0:
-                segments.append(("h", min(cx, nx), cy))
-            else:
-                segments.append(("v", cx, min(cy, ny)))
-            cx, cy = nx, ny
-        if not segments:
-            raise GameError("Стенка не помещается на поле.")
+        if orientation == "vertical":
+            segments = [("v", gx, gy - 1), ("v", gx, gy)]
+        else:
+            segments = [("h", gx - 1, gy), ("h", gx, gy)]
         self.walls.update(segments)
 
     def _wall_path_clear(
@@ -1644,8 +1633,11 @@ class Game:
         if self.king_hp[side] > 0:
             return
 
+        king_cell = self.pieces.get(king_id)
         castle_id = f"{side}_castle"
         self.pieces.pop(king_id, None)
+        if king_cell is not None:
+            self._schedule_refill_for_vacated_cell(king_cell)
         if castle_id in self.pieces:
             castle_cell = self.pieces.pop(castle_id)
             self.castle_directions.pop(castle_id, None)
@@ -1678,8 +1670,11 @@ class Game:
         if self.castle_hp[side] > 0:
             return
 
+        castle_cell = self.pieces.get(castle_id)
         self.pieces.pop(castle_id, None)
         self.castle_directions.pop(castle_id, None)
+        if castle_cell is not None:
+            self._schedule_refill_for_vacated_cell(castle_cell)
 
     def _is_occupied(self, cell: tuple[int, int], except_piece_id: str = "") -> bool:
         for piece_id, piece_cell in self.pieces.items():
