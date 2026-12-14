@@ -8,7 +8,7 @@ HANDS_PUBLIC = True  # Руки открыты. Логика итоговых к
 # Настройки партии. Новые варианты правил добавляются сюда и в normalize_settings().
 DEFAULT_SETTINGS = {
     "refill_mode": "immediate",
-    "refill_delay": 1,
+    "refill_delay": 4,
     "king_hp": 2,
     "castle_hp": 5,
     "damage_mode": "move",
@@ -18,8 +18,8 @@ DEFAULT_SETTINGS = {
     "cannon_range": 2,
     "eliminate_count": 8,
     "protect_count": 8,
-    "tarot_probabilities": [30, 10, 3, 0, 0],
-    "tarot_refill_probabilities": [30, 10, 3, 0, 0],
+    "tarot_probabilities": [37, 10, 3, 0, 0],
+    "tarot_refill_probabilities": [37, 10, 3, 0, 0],
     "tarot_spawn_mode": "count",
     "tarot_cell_probability": 30,
     "clock_start": 180,
@@ -34,7 +34,7 @@ TAROT_SPAWN_MODES = ("count", "per_cell")
 HP_MIN = 1
 HP_MAX_CHOICE = 10
 COMMUNITY_SLOTS_OPTIONS = (5, 6, 7)
-DEFAULT_TAROT_PROBABILITIES = [30, 10, 3, 0, 0]
+DEFAULT_TAROT_PROBABILITIES = [37, 10, 3, 0, 0]
 
 
 def _normalize_hp(value: object, default: int | None) -> int | None:

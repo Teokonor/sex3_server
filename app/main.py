@@ -85,6 +85,22 @@ def leaderboard(db: Session = Depends(get_db)) -> dict:
             {
                 "username": user.username,
                 "rating": int(user.rating or 1200),
+                "wins": int(user.wins or 0),
+                "draws": int(user.draws or 0),
+                "losses": int(user.losses or 0),
+                "winrate": (
+                    round(
+                        int(user.wins or 0)
+                        * 100.0
+                        / max(
+                            1,
+                            int(user.wins or 0)
+                            + int(user.draws or 0)
+                            + int(user.losses or 0),
+                        ),
+                        1,
+                    )
+                ),
             }
             for user in users
         ],
@@ -532,6 +548,15 @@ def _apply_room_ratings(room: GameRoom) -> None:
         new_black = max(100, black_rating + elo_delta(black_rating, white_rating, black_score))
         white_user.rating = new_white
         black_user.rating = new_black
+        if winner == "draw":
+            white_user.draws = int(white_user.draws or 0) + 1
+            black_user.draws = int(black_user.draws or 0) + 1
+        elif winner == "white":
+            white_user.wins = int(white_user.wins or 0) + 1
+            black_user.losses = int(black_user.losses or 0) + 1
+        else:
+            white_user.losses = int(white_user.losses or 0) + 1
+            black_user.wins = int(black_user.wins or 0) + 1
         db.commit()
         room.game.ratings["white"] = new_white
         room.game.ratings["black"] = new_black

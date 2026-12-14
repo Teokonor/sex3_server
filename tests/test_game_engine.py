@@ -82,7 +82,8 @@ def test_settings_normalization_and_validation() -> None:
     defaults = normalize_settings({})
     assert defaults["board_size"] == 5
     assert defaults["king_hp"] == 2
-    assert defaults["tarot_probabilities"] == [30, 10, 3, 0, 0]
+    assert defaults["tarot_probabilities"] == [37, 10, 3, 0, 0]
+    assert defaults["refill_delay"] == 4
 
     assert normalize_settings({"king_hp": "unlimited"})["king_hp"] is None
     assert normalize_settings({"king_hp": 99})["king_hp"] == 2
@@ -310,15 +311,14 @@ def test_random_field_elimination_and_refill_modes() -> None:
         assert g.board[g._cell_index(cell)] is not None
 
 
-@pytest.mark.parametrize("effect", ["strength", "hanged_man"])
-def test_rank_changing_tarot_rejects_hand_target(effect: str) -> None:
+def test_strength_rejects_hand_target() -> None:
     g = game_with()
     reset_board(g)
     g.hands["white"] = [card(5)]
     g.pending_tarot = {
         "side": "white",
-        "effect": effect,
-        "tarot_id": f"tarot_{effect}",
+        "effect": "strength",
+        "tarot_id": "tarot_strength",
     }
     with pytest.raises(GameError):
         g.apply_tarot_choice("white", {"target": "hand", "index": 0})
@@ -326,20 +326,98 @@ def test_rank_changing_tarot_rejects_hand_target(effect: str) -> None:
     assert g.pending_tarot is not None
 
 
-@pytest.mark.parametrize("effect", ["star", "moon", "sun", "world"])
-def test_suit_changing_tarot_rejects_hand_target(effect: str) -> None:
+def test_sun_rejects_hand_target() -> None:
     g = game_with()
     reset_board(g)
     g.hands["white"] = [card(5)]
     g.pending_tarot = {
         "side": "white",
-        "effect": effect,
-        "tarot_id": f"tarot_{effect}",
+        "effect": "sun",
+        "tarot_id": "tarot_sun",
     }
     with pytest.raises(GameError):
         g.apply_tarot_choice("white", {"target": "hand", "index": 0})
     assert g.hands["white"][0].rank == 5
     assert g.pending_tarot is not None
+
+
+@pytest.mark.parametrize("effect", ["hanged_man", "star", "moon", "world"])
+def test_removed_tarots_have_no_effect(effect: str) -> None:
+    g = game_with()
+    reset_board(g)
+    g.pending_tarot = None
+    assert g._apply_tarot_effect("white", f"tarot_{effect}") == "advance"
+    assert g.pending_tarot is None
+
+
+def test_strength_can_increase_or_decrease() -> None:
+    g = game_with()
+    reset_board(g)
+    g.board[g._cell_index((0, 0))] = card(5)
+    g.community[0] = card(8)
+    g.pending_tarot = {"side": "white", "effect": "strength"}
+    g.apply_tarot_choice(
+        "white",
+        {"target": "board", "cell": [0, 0], "delta": -1},
+    )
+    assert g.board[g._cell_index((0, 0))].rank == 4
+
+    g.current_player = "white"
+    g.pending_tarot = {"side": "white", "effect": "strength"}
+    g.apply_tarot_choice(
+        "white",
+        {"target": "community", "slot": 0, "delta": 1},
+    )
+    assert g.community[0].rank == 9
+
+
+def test_sun_allows_any_suit() -> None:
+    g = game_with()
+    reset_board(g)
+    g.community[0] = card(8, "c")
+    g.pending_tarot = {"side": "white", "effect": "sun"}
+    g.apply_tarot_choice("white", {"slot": 0, "suit": "s"})
+    assert g.community[0].suit == "s"
+    assert g.community[0].rank == 8
+
+
+def test_initial_tarot_sequence_places_one_when_first_roll_succeeds() -> None:
+    g = Game(
+        {
+            "tarot_enabled": True,
+            "tarot_probabilities": [100, 0, 0, 0, 0],
+            "tarot_refill_probabilities": [100, 0, 0, 0, 0],
+        }
+    )
+    assert sum(1 for c in g.board if c is not None and c.kind == "tarot") == 1
+
+
+def test_after_three_tarot_sequence_stops_after_failure() -> None:
+    g = game_with(refill_mode="after_three", tarot_enabled=True)
+    reset_board(g)
+    g.board = [None] * (g.board_size * g.board_size)
+    g.pieces = {}
+    g.community = [card(10), card(11), card(12), None, None]
+    g.refill_after_three_done = False
+    g.tarot_refill_probabilities = [100, 100, 0, 0, 0]
+    g._maybe_refill_after_three()
+    tarots = sum(1 for c in g.board if c is not None and c.kind == "tarot")
+    assert tarots == 2
+
+
+def test_tarot_weights_match_new_distribution() -> None:
+    assert TAROT_WEIGHTS["tarot_empress"] == 0.6
+    assert TAROT_WEIGHTS["tarot_emperor"] == 0.3
+    assert TAROT_WEIGHTS["tarot_judgement"] == 0.1
+    assert TAROT_WEIGHTS["tarot_strength"] == 10.0
+    assert TAROT_WEIGHTS["tarot_sun"] == 10.0
+    assert TAROT_WEIGHTS["tarot_tower"] == 15.0
+    assert TAROT_WEIGHTS["tarot_chariot"] == 21.0
+    assert TAROT_WEIGHTS["tarot_hanged_man"] == 0.0
+    assert TAROT_WEIGHTS["tarot_star"] == 0.0
+    assert TAROT_WEIGHTS["tarot_moon"] == 0.0
+    assert TAROT_WEIGHTS["tarot_world"] == 0.0
+    assert sum(TAROT_WEIGHTS.values()) == pytest.approx(100.0)
 
 
 def test_unique_tarots_are_drawn_once() -> None:
@@ -394,10 +472,10 @@ def test_no_pieces_draw_and_version_rules() -> None:
     g.skip("white")
     assert g.game_over and g.result["winner"] == "draw"
 
-    assert SERVER_VERSION == "0.7"
-    assert versions_compatible("0.7", "0.7.0")
-    assert versions_compatible("0.7", "0.7.9")
-    assert not versions_compatible("0.7", "0.6.0")
-    assert not versions_compatible("0.7", "0.8.0")
-    assert not versions_compatible("0.7", "")
-    assert "0.7" in version_text("0.7", "0.6.0")
+    assert SERVER_VERSION == "0.8"
+    assert versions_compatible("0.8", "0.8.0")
+    assert versions_compatible("0.8", "0.8.9")
+    assert not versions_compatible("0.8", "0.7.0")
+    assert not versions_compatible("0.8", "0.9.0")
+    assert not versions_compatible("0.8", "")
+    assert "0.8" in version_text("0.8", "0.7.0")

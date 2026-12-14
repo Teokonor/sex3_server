@@ -65,5 +65,5 @@ def register(client: TestClient, username: str, password: str = "pass") -> dict:
     return response.json()
 
 
-def ws_url(token: str, version: str = "0.7.0") -> str:
+def ws_url(token: str, version: str = "0.8.0") -> str:
     return f"/ws?token={token}&version={version}"

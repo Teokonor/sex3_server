@@ -20,6 +20,9 @@ class User(Base):
     username = Column(String(20), nullable=False, unique=True, index=True)
     password = Column(String(128), nullable=False)
     rating = Column(Integer, nullable=False, default=1200)
+    wins = Column(Integer, nullable=False, default=0)
+    draws = Column(Integer, nullable=False, default=0)
+    losses = Column(Integer, nullable=False, default=0)
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
 
     tokens = relationship("AuthToken", back_populates="user", cascade="all, delete-orphan")

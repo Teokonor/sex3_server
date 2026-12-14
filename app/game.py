@@ -112,19 +112,26 @@ class Game:
             if (index % self.board_size, index // self.board_size) not in starting_cells
         ]
 
-        if self.tarot_enabled and self.tarot_spawn_mode == "per_cell":
-            chance = self.tarot_cell_probability / 100.0
-            for cell in available_cells:
-                if random.random() < chance:
+        random.shuffle(available_cells)
+        if self.tarot_enabled:
+            if self.tarot_spawn_mode == "per_cell":
+                chance = self.tarot_cell_probability / 100.0
+                for cell in available_cells:
+                    if random.random() < chance:
+                        card = self._draw_tarot_card()
+                        if card is not None:
+                            self.board[self._cell_index(cell)] = card
+            else:
+                for cell in available_cells:
+                    current_tarot = self._tarot_on_board()
+                    chance = self._tarot_spawn_chance(
+                        current_tarot, self.tarot_probabilities
+                    )
+                    if random.random() >= chance:
+                        break
                     card = self._draw_tarot_card()
-                    if card is not None:
-                        self.board[self._cell_index(cell)] = card
-        else:
-            tarot_count = self._roll_initial_tarot_count() if self.tarot_enabled else 0
-            tarot_cells = random.sample(available_cells, tarot_count)
-            for cell in tarot_cells:
-                card = self._draw_tarot_card()
-                if card is not None:
+                    if card is None:
+                        break
                     self.board[self._cell_index(cell)] = card
 
         for cell in available_cells:
@@ -482,16 +489,15 @@ class Game:
                 "Правила изменены картой Judgement: мгновенная победа.",
             )
             return "stop"
+        if effect in ("hanged_man", "star", "moon", "world"):
+            return "advance"
         if effect in (
-            "chariot", "wheel", "strength", "hanged_man", "devil",
-            "star", "moon", "sun", "world", "tower",
+            "chariot", "wheel", "strength", "devil", "sun", "tower",
         ):
-            if effect in ("star", "moon", "sun", "world"):
-                if not any(
-                    card is not None and card.kind == "card"
-                    for card in self.community
-                ):
-                    return "advance"
+            if effect == "strength" and not self._has_strength_target():
+                return "advance"
+            if effect == "sun" and not self._has_sun_target():
+                return "advance"
             if effect == "devil" and all(card is not None for card in self.community):
                 return "advance"
             if effect == "wheel" and not any(
@@ -501,6 +507,20 @@ class Game:
             self.pending_tarot = {"side": side, "effect": effect, "tarot_id": tarot_id}
             return "wait"
         return "advance"
+
+    def _has_strength_target(self) -> bool:
+        if any(card is not None and card.kind == "card" for card in self.board):
+            return True
+        return any(
+            card is not None and card.kind == "card" and index not in self.community_auras
+            for index, card in enumerate(self.community)
+        )
+
+    def _has_sun_target(self) -> bool:
+        return any(
+            card is not None and card.kind == "card" and index not in self.community_auras
+            for index, card in enumerate(self.community)
+        )
 
     def apply_tarot_choice(self, side: str, payload: dict) -> None:
         self._ensure_turn(side)
@@ -540,8 +560,13 @@ class Game:
             self.board[index] = hand[hand_index]
             self.board_auras.discard(index)
             hand[hand_index] = board_card
-        elif effect in ("strength", "hanged_man"):
-            delta = 1 if effect == "strength" else -1
+        elif effect == "strength":
+            try:
+                delta = int(payload.get("delta", 1))
+            except (TypeError, ValueError):
+                raise GameError("Некорректный выбор Strength.")
+            if delta not in (1, -1):
+                raise GameError("Некорректный выбор Strength.")
             target = str(payload.get("target", ""))
             if target == "board":
                 cell = self._payload_cell(payload)
@@ -562,8 +587,10 @@ class Game:
                 self.community[slot] = self._adjust_card_rank(card, delta)
             else:
                 raise GameError("Некорректная цель для эффекта таро.")
-        elif effect in ("star", "moon", "sun", "world"):
-            suit = {"star": "d", "moon": "c", "sun": "h", "world": "s"}[effect]
+        elif effect == "sun":
+            suit = str(payload.get("suit", ""))
+            if suit not in SUITS:
+                raise GameError("Некорректная масть.")
             slot = int(payload.get("slot", -1))
             if slot < 0 or slot >= len(self.community):
                 raise GameError("Некорректная общая ячейка.")
@@ -864,6 +891,7 @@ class Game:
 
         if self.tarot_enabled and self.tarot_spawn_mode == "per_cell":
             chance = self.tarot_cell_probability / 100.0
+            random.shuffle(empty_cells)
             for cell in empty_cells:
                 index = self._cell_index(cell)
                 self.board_auras.discard(index)
@@ -877,28 +905,25 @@ class Game:
                     self.board[index] = card
             return
 
-        current_tarot = self._tarot_on_board()
-        extra_tarot = self._roll_tarot_extra(current_tarot)
-        tarot_cells = random.sample(empty_cells, min(extra_tarot, len(empty_cells)))
-        placed_tarot: set[tuple[int, int]] = set()
-        for cell in tarot_cells:
-            card = self._draw_tarot_card()
-            if card is None:
-                break
-            index = self._cell_index(cell)
-            self.board_auras.discard(index)
-            self.board[index] = card
-            placed_tarot.add(cell)
-
+        random.shuffle(empty_cells)
+        tarot_sequence_active = True
         for cell in empty_cells:
-            if cell in placed_tarot:
-                continue
-            card = self._draw_main_card()
-            if card is None:
-                break
             index = self._cell_index(cell)
             self.board_auras.discard(index)
-            self.board[index] = card
+            if tarot_sequence_active:
+                current_tarot = self._tarot_on_board()
+                chance = self._tarot_spawn_chance(
+                    current_tarot, self.tarot_refill_probabilities
+                )
+                if random.random() < chance:
+                    card = self._draw_tarot_card()
+                    if card is not None:
+                        self.board[index] = card
+                        continue
+                tarot_sequence_active = False
+            card = self._draw_main_card()
+            if card is not None:
+                self.board[index] = card
 
     def _draw_main_card(self) -> Card | None:
         if not self.deck and self.discard:
@@ -908,11 +933,6 @@ class Game:
         if not self.deck:
             return None
         return self.deck.pop()
-
-    def _roll_initial_tarot_count(self) -> int:
-        probabilities = self.tarot_probabilities
-        weights = [100 - sum(probabilities)] + probabilities
-        return random.choices(range(6), weights=weights)[0]
 
     def _schedule_refill_for_vacated_cell(self, cell: tuple[int, int]) -> None:
         if self.settings["refill_mode"] != "immediate":
@@ -943,8 +963,9 @@ class Game:
                 chance = self.tarot_cell_probability / 100.0
             else:
                 current_tarot = self._tarot_on_board()
-                if current_tarot < 5:
-                    chance = sum(self.tarot_probabilities[current_tarot:]) / 100.0
+                chance = self._tarot_spawn_chance(
+                    current_tarot, self.tarot_probabilities
+                )
         self.board_auras.discard(index)
         if random.random() < chance:
             card = self._draw_tarot_card()
@@ -954,14 +975,6 @@ class Game:
         card = self._draw_main_card()
         if card is not None:
             self.board[index] = card
-
-    def _roll_tarot_extra(self, current_tarot: int) -> int:
-        if not self.tarot_enabled or current_tarot >= 5:
-            return 0
-        probabilities = self.tarot_refill_probabilities
-        no_extra = 100 - sum(probabilities[current_tarot:])
-        weights = [no_extra] + probabilities[current_tarot:]
-        return random.choices(range(len(weights)), weights=weights)[0]
 
     def _draw_tarot_card(self) -> Card | None:
         if not self.tarot_deck:
@@ -981,6 +994,15 @@ class Game:
 
     def _tarot_on_board(self) -> int:
         return sum(1 for card in self.board if card is not None and card.kind == "tarot")
+
+    def _tarot_spawn_chance(
+        self, current_tarot: int, probabilities: list[int]
+    ) -> float:
+        if not self.tarot_enabled or current_tarot < 0:
+            return 0.0
+        if current_tarot >= len(probabilities):
+            return 0.0
+        return max(0.0, min(1.0, sum(probabilities[current_tarot:]) / 100.0))
 
     def resign(self, side: str) -> None:
         if self.game_over:
