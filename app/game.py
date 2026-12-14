@@ -550,12 +550,6 @@ class Game:
                 if card is None or card.kind != "card":
                     raise GameError("На выбранной клетке нет обычной карты.")
                 self.board[index] = self._adjust_card_rank(card, delta)
-            elif target == "hand":
-                hand_index = int(payload.get("index", -1))
-                hand = self.hands.get(side, [])
-                if hand_index < 0 or hand_index >= len(hand):
-                    raise GameError("Некорректная карта в руке.")
-                hand[hand_index] = self._adjust_card_rank(hand[hand_index], delta)
             elif target == "community":
                 slot = int(payload.get("slot", -1))
                 if slot < 0 or slot >= len(self.community):

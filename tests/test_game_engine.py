@@ -310,6 +310,38 @@ def test_random_field_elimination_and_refill_modes() -> None:
         assert g.board[g._cell_index(cell)] is not None
 
 
+@pytest.mark.parametrize("effect", ["strength", "hanged_man"])
+def test_rank_changing_tarot_rejects_hand_target(effect: str) -> None:
+    g = game_with()
+    reset_board(g)
+    g.hands["white"] = [card(5)]
+    g.pending_tarot = {
+        "side": "white",
+        "effect": effect,
+        "tarot_id": f"tarot_{effect}",
+    }
+    with pytest.raises(GameError):
+        g.apply_tarot_choice("white", {"target": "hand", "index": 0})
+    assert g.hands["white"][0].rank == 5
+    assert g.pending_tarot is not None
+
+
+@pytest.mark.parametrize("effect", ["star", "moon", "sun", "world"])
+def test_suit_changing_tarot_rejects_hand_target(effect: str) -> None:
+    g = game_with()
+    reset_board(g)
+    g.hands["white"] = [card(5)]
+    g.pending_tarot = {
+        "side": "white",
+        "effect": effect,
+        "tarot_id": f"tarot_{effect}",
+    }
+    with pytest.raises(GameError):
+        g.apply_tarot_choice("white", {"target": "hand", "index": 0})
+    assert g.hands["white"][0].rank == 5
+    assert g.pending_tarot is not None
+
+
 def test_unique_tarots_are_drawn_once() -> None:
     assert UNIQUE_TAROT_IDS == {
         "tarot_fool",
