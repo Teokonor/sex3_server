@@ -7,114 +7,26 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from uuid import uuid4
 
-from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
-from pydantic import BaseModel
+from fastapi import Depends, FastAPI, WebSocket, WebSocketDisconnect
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from .auth import (
-    create_user,
-    elo_delta,
-    get_user_by_token,
-    get_user_by_username,
-    issue_token,
-    revoke_token,
-    username_error,
-    verify_password,
-)
+from .auth import elo_delta, get_user_by_token
+from .auth_routes import router as auth_router
 from .db import SessionLocal, get_db, run_migrations
-from .game import Game, GameError, normalize_settings, other_side, settings_error
+from .game import Game, GameError, other_side
+from .settings import normalize_settings, settings_error
 from .models import User
 from .replays import get_replay, list_replays, save_replay
 from .version import SERVER_VERSION, version_text, versions_compatible
 
 app = FastAPI(title="Sex3 Poker Dvor Server")
-
-
-class AuthCredentials(BaseModel):
-    username: str
-    password: str
+app.include_router(auth_router)
 
 
 @app.on_event("startup")
 def _startup() -> None:
     run_migrations()
-
-
-def _auth_user(db: Session, authorization: str | None) -> User | None:
-    if not authorization:
-        return None
-    token = authorization.strip()
-    if token.lower().startswith("bearer "):
-        token = token[7:].strip()
-    return get_user_by_token(db, token)
-
-
-@app.post("/auth/register")
-def auth_register(payload: AuthCredentials, db: Session = Depends(get_db)) -> dict:
-    username = payload.username.strip()
-    error = username_error(username)
-    if error:
-        raise HTTPException(status_code=400, detail=error)
-    if not payload.password:
-        raise HTTPException(status_code=400, detail="Пароль не может быть пустым.")
-    if len(payload.password) > 128:
-        raise HTTPException(status_code=400, detail="Пароль слишком длинный.")
-    if get_user_by_username(db, username) is not None:
-        raise HTTPException(status_code=409, detail="Этот никнейм уже занят.")
-    try:
-        user = create_user(db, username, payload.password)
-    except IntegrityError:
-        db.rollback()
-        raise HTTPException(status_code=409, detail="Этот никнейм уже занят.")
-    token = issue_token(db, user)
-    return {
-        "token": token,
-        "user": {"id": user.id, "username": user.username, "rating": user.rating},
-        "server_version": SERVER_VERSION,
-    }
-
-
-@app.post("/auth/login")
-def auth_login(payload: AuthCredentials, db: Session = Depends(get_db)) -> dict:
-    username = payload.username.strip()
-    user = get_user_by_username(db, username)
-    if user is None or not verify_password(user, payload.password):
-        raise HTTPException(status_code=401, detail="Неверный никнейм или пароль.")
-    token = issue_token(db, user)
-    return {
-        "token": token,
-        "user": {"id": user.id, "username": user.username, "rating": user.rating},
-        "server_version": SERVER_VERSION,
-    }
-
-
-@app.get("/auth/me")
-def auth_me(
-    authorization: str | None = Header(default=None),
-    db: Session = Depends(get_db),
-) -> dict:
-    user = _auth_user(db, authorization)
-    if user is None:
-        raise HTTPException(status_code=401, detail="Сессия не найдена.")
-    return {
-        "user": {"id": user.id, "username": user.username, "rating": user.rating},
-        "server_version": SERVER_VERSION,
-    }
-
-
-@app.post("/auth/logout")
-def auth_logout(
-    authorization: str | None = Header(default=None),
-    db: Session = Depends(get_db),
-) -> dict:
-    if authorization:
-        token = authorization.strip()
-        if token.lower().startswith("bearer "):
-            token = token[7:].strip()
-        revoke_token(db, token)
-    return {"ok": True}
 
 
 @dataclass

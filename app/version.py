@@ -4,9 +4,7 @@ from __future__ import annotations
 # Формат версии: 0.x
 # Первое число не меняется до релиза.
 # Второе число меняется при изменениях серверной части.
-SERVER_VERSION = "0.6"
-SERVER_MAJOR = 0
-SERVER_MINOR = 6
+SERVER_VERSION = "0.7"
 
 
 def parse_version(value: str) -> tuple[int, int, int] | None:

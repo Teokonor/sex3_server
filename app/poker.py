@@ -102,24 +102,6 @@ def is_decided_by_kicker(winner_score: Sequence[int], loser_score: Sequence[int]
     return compare_scores(winner_score, loser_score) > 0
 
 
-def combination_cards(cards: Sequence[Card], score: Sequence[int]) -> list[Card]:
-    cards = list(cards)
-    if not score:
-        return cards
-
-    category = score[0]
-    if category == 0:
-        best_rank = max(card.rank for card in cards)
-        return [next(card for card in cards if card.rank == best_rank)]
-    if category in (1, 3, 7):
-        target_rank = score[1]
-        return [card for card in cards if card.rank == target_rank]
-    if category == 2:
-        wanted = {score[1], score[2]}
-        return [card for card in cards if card.rank in wanted]
-    return cards
-
-
 def _hand_name(score: Sequence[int]) -> str:
     if not score:
         return "Нет комбинации"

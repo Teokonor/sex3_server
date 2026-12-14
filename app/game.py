@@ -2,320 +2,38 @@ from __future__ import annotations
 
 import random
 import time
-from typing import Iterable
 
+from .board import (
+    ADJACENT_OFFSETS,
+    BISHOP_DIRECTIONS,
+    CASTLE_DIRECTION_ORDER,
+    KNIGHT_OFFSETS,
+    QUEEN_DIRECTIONS,
+    ROOK_DIRECTIONS,
+    WALL_ORIENTATIONS,
+    cannon_protected_cells,
+    wall_blocks_step,
+    wall_path_clear,
+    wall_segments,
+)
+from .deck import RANK_FILE, SUIT_FILE, SUITS, build_deck, build_special_cards
+from .tarot import (
+    TAROT_DEFINITIONS,
+    TAROT_WEIGHTS,
+    UNIQUE_TAROT_IDS,
+    build_tarot_deck,
+)
 from .poker import (
     Card,
     best_hand,
     compare_scores,
     is_decided_by_kicker,
 )
-
-BOARD_SIZE = 5
-BOARD_SIZE_OPTIONS = (5, 6, 7)
-CANNON_RANGE_OPTIONS = (2, 3)
-SPECIAL_COUNT_MAX = 15
-HANDS_PUBLIC = True  # Руки открыты. Логика итоговых комбинаций от этого не зависит.
-
-# Настройки партии. Новые варианты правил добавляются сюда и в normalize_settings().
-DEFAULT_SETTINGS = {
-    "refill_mode": "immediate",
-    "refill_delay": 1,
-    "king_hp": 2,
-    "castle_hp": 5,
-    "damage_mode": "move",
-    "tarot_enabled": True,
-    "board_size": 5,
-    "community_slots": 5,
-    "cannon_range": 2,
-    "eliminate_count": 8,
-    "protect_count": 8,
-    "tarot_probabilities": [30, 10, 3, 0, 0],
-    "tarot_refill_probabilities": [30, 10, 3, 0, 0],
-    "tarot_spawn_mode": "count",
-    "tarot_cell_probability": 30,
-    "clock_start": 180,
-    "clock_increment": 10,
-    "clock_control_enabled": False,
-    "clock_control_move": 40,
-    "clock_control_bonus": 400,
-}
-REFILL_MODES = ("immediate", "after_three")
-DAMAGE_MODES = ("move", "action", "both")
-TAROT_SPAWN_MODES = ("count", "per_cell")
-HP_MIN = 1
-HP_MAX_CHOICE = 10
-COMMUNITY_SLOTS_OPTIONS = (5, 6, 7)
-DEFAULT_TAROT_PROBABILITIES = [30, 10, 3, 0, 0]
-
-
-def _normalize_hp(value: object, default: int | None) -> int | None:
-    if value is None or value == "unlimited":
-        return None
-    try:
-        number = int(value)
-    except (TypeError, ValueError):
-        return default
-    if HP_MIN <= number <= HP_MAX_CHOICE:
-        return number
-    return default
-
-
-def _normalize_choice(value: object, options: tuple[int, ...], default: int) -> int:
-    try:
-        number = int(value)
-    except (TypeError, ValueError):
-        return default
-    return number if number in options else default
-
-
-def _normalize_count(value: object, default: int) -> int:
-    try:
-        number = int(value)
-    except (TypeError, ValueError):
-        return default
-    return max(0, min(SPECIAL_COUNT_MAX, number))
-
-
-def _normalize_bool(value: object, default: bool) -> bool:
-    if isinstance(value, bool):
-        return value
-    if value in (0, 1):
-        return bool(value)
-    if isinstance(value, str):
-        return value.lower() in ("1", "true", "yes", "on")
-    return default
-
-
-def _normalize_probabilities(value: object) -> list[int]:
-    if not isinstance(value, (list, tuple)) or len(value) != 5:
-        return list(DEFAULT_TAROT_PROBABILITIES)
-    result: list[int] = []
-    for item in value:
-        try:
-            number = int(item)
-        except (TypeError, ValueError):
-            number = 0
-        result.append(max(0, min(100, number)))
-    for index in range(1, 5):
-        result[index] = min(result[index], result[index - 1])
-    remaining = 100
-    for index in range(5):
-        result[index] = min(result[index], remaining)
-        remaining -= result[index]
-    return result
-
-
-def _normalize_clock_int(value: object, default: int, minimum: int, maximum: int) -> int:
-    try:
-        number = int(value)
-    except (TypeError, ValueError):
-        return default
-    return max(minimum, min(maximum, number))
-
-
-def normalize_settings(raw: object) -> dict:
-    settings = dict(DEFAULT_SETTINGS)
-    settings["tarot_probabilities"] = list(DEFAULT_TAROT_PROBABILITIES)
-    settings["tarot_refill_probabilities"] = list(DEFAULT_TAROT_PROBABILITIES)
-    if isinstance(raw, dict):
-        refill_mode = raw.get("refill_mode")
-        if refill_mode in REFILL_MODES:
-            settings["refill_mode"] = refill_mode
-        if "refill_delay" in raw:
-            settings["refill_delay"] = _normalize_clock_int(
-                raw["refill_delay"], DEFAULT_SETTINGS["refill_delay"], 1, 10
-            )
-        if "king_hp" in raw:
-            settings["king_hp"] = _normalize_hp(raw["king_hp"], DEFAULT_SETTINGS["king_hp"])
-        if "castle_hp" in raw:
-            settings["castle_hp"] = _normalize_hp(raw["castle_hp"], DEFAULT_SETTINGS["castle_hp"])
-        damage_mode = raw.get("damage_mode")
-        if damage_mode in DAMAGE_MODES:
-            settings["damage_mode"] = damage_mode
-        if "tarot_enabled" in raw:
-            settings["tarot_enabled"] = _normalize_bool(
-                raw["tarot_enabled"], DEFAULT_SETTINGS["tarot_enabled"]
-            )
-        if "board_size" in raw:
-            settings["board_size"] = _normalize_choice(
-                raw["board_size"], BOARD_SIZE_OPTIONS, DEFAULT_SETTINGS["board_size"]
-            )
-        if "community_slots" in raw:
-            settings["community_slots"] = _normalize_choice(
-                raw["community_slots"], COMMUNITY_SLOTS_OPTIONS, DEFAULT_SETTINGS["community_slots"]
-            )
-        if "cannon_range" in raw:
-            settings["cannon_range"] = _normalize_choice(
-                raw["cannon_range"], CANNON_RANGE_OPTIONS, DEFAULT_SETTINGS["cannon_range"]
-            )
-        if "eliminate_count" in raw:
-            settings["eliminate_count"] = _normalize_count(
-                raw["eliminate_count"], DEFAULT_SETTINGS["eliminate_count"]
-            )
-        if "protect_count" in raw:
-            settings["protect_count"] = _normalize_count(
-                raw["protect_count"], DEFAULT_SETTINGS["protect_count"]
-            )
-        if "tarot_probabilities" in raw:
-            settings["tarot_probabilities"] = _normalize_probabilities(raw["tarot_probabilities"])
-        if "tarot_refill_probabilities" in raw:
-            settings["tarot_refill_probabilities"] = _normalize_probabilities(
-                raw["tarot_refill_probabilities"]
-            )
-        else:
-            settings["tarot_refill_probabilities"] = list(settings["tarot_probabilities"])
-        spawn_mode = raw.get("tarot_spawn_mode")
-        if spawn_mode in TAROT_SPAWN_MODES:
-            settings["tarot_spawn_mode"] = spawn_mode
-        if "tarot_cell_probability" in raw:
-            settings["tarot_cell_probability"] = _normalize_clock_int(
-                raw["tarot_cell_probability"],
-                DEFAULT_SETTINGS["tarot_cell_probability"],
-                0,
-                100,
-            )
-        if "clock_start" in raw:
-            settings["clock_start"] = _normalize_clock_int(
-                raw["clock_start"], DEFAULT_SETTINGS["clock_start"], 60, 3600
-            )
-        if "clock_increment" in raw:
-            settings["clock_increment"] = _normalize_clock_int(
-                raw["clock_increment"], DEFAULT_SETTINGS["clock_increment"], 0, 300
-            )
-        if "clock_control_enabled" in raw:
-            settings["clock_control_enabled"] = _normalize_bool(
-                raw["clock_control_enabled"], DEFAULT_SETTINGS["clock_control_enabled"]
-            )
-        if "clock_control_move" in raw:
-            settings["clock_control_move"] = _normalize_clock_int(
-                raw["clock_control_move"], DEFAULT_SETTINGS["clock_control_move"], 1, 100
-            )
-        if "clock_control_bonus" in raw:
-            settings["clock_control_bonus"] = _normalize_clock_int(
-                raw["clock_control_bonus"], DEFAULT_SETTINGS["clock_control_bonus"], 0, 3600
-            )
-    return settings
-
-
-def settings_error(settings: dict) -> str:
-    board_size = int(settings["board_size"])
-    required = board_size * board_size + 8
-    available = 52 + int(settings["eliminate_count"]) + int(settings["protect_count"])
-    if available < required:
-        return (
-            f"Некорректные настройки: для поля {board_size}×{board_size} нужно "
-            f"минимум {required} карт в основной колоде, сейчас {available}."
-        )
-    return ""
-
-
-# Карты таро: (id, вес). Частые карты имеют больший вес, редкие — меньший.
-TAROT_DEFINITIONS = [
-    ("tarot_fool", 0.3),
-    ("tarot_magician", 3.0),
-    ("tarot_high_priestess", 0.1),
-    ("tarot_empress", 0.2),
-    ("tarot_emperor", 0.1),
-    ("tarot_hierophant", 0.1),
-    ("tarot_lovers", 0.1),
-    ("tarot_chariot", 15.0),
-    ("tarot_justice", 3.0),
-    ("tarot_hermit", 4.0),
-    ("tarot_wheel", 3.0),
-    ("tarot_strength", 5.0),
-    ("tarot_hanged_man", 5.0),
-    ("tarot_death", 7.0),
-    ("tarot_temperance", 7.0),
-    ("tarot_devil", 3.0),
-    ("tarot_tower", 8.0),
-    ("tarot_star", 9.0),
-    ("tarot_moon", 9.0),
-    ("tarot_sun", 9.0),
-    ("tarot_judgement", 0.1),
-    ("tarot_world", 9.0),
-]
-TAROT_WEIGHTS = dict(TAROT_DEFINITIONS)
-
-# Карты, которые могут появиться на поле только один раз за партию.
-UNIQUE_TAROT_IDS = {
-    "tarot_fool",
-    "tarot_magician",
-    "tarot_empress",
-    "tarot_emperor",
-    "tarot_justice",
-    "tarot_hermit",
-    "tarot_judgement",
-}
-
-
-SUITS = ("c", "d", "h", "s")
-SUIT_FILE = {
-    "c": "clubs",
-    "d": "diamonds",
-    "h": "hearts",
-    "s": "spades",
-}
-RANK_FILE = {
-    2: "2",
-    3: "3",
-    4: "4",
-    5: "5",
-    6: "6",
-    7: "7",
-    8: "8",
-    9: "9",
-    10: "10",
-    11: "jack",
-    12: "queen",
-    13: "king",
-    14: "ace",
-}
-
-ADJACENT_OFFSETS = [
-    (-1, -1), (0, -1), (1, -1),
-    (-1, 0), (1, 0),
-    (-1, 1), (0, 1), (1, 1),
-]
-KNIGHT_OFFSETS = [
-    (1, -2), (2, -1), (2, 1), (1, 2),
-    (-1, 2), (-2, 1), (-2, -1), (-1, -2),
-]
-ROOK_DIRECTIONS = [(1, 0), (-1, 0), (0, 1), (0, -1)]
-BISHOP_DIRECTIONS = [(1, 1), (1, -1), (-1, 1), (-1, -1)]
-QUEEN_DIRECTIONS = ROOK_DIRECTIONS + BISHOP_DIRECTIONS
-
-CASTLE_DIRECTION_ORDER = ["ne", "se", "sw", "nw"]
-WALL_ORIENTATIONS = ("vertical", "horizontal")
-CASTLE_DIRECTION_CELLS = {
-    "ne": (1, -1),
-    "se": (1, 1),
-    "sw": (-1, 1),
-    "nw": (-1, -1),
-}
+from .settings import HANDS_PUBLIC, normalize_settings, settings_error
 
 
 class GameError(Exception):
     pass
-
-
-def build_deck() -> list[Card]:
-    deck: list[Card] = []
-    for suit in SUITS:
-        for rank in range(2, 15):
-            deck.append(Card(f"{SUIT_FILE[suit]}_{RANK_FILE[rank]}", rank, suit))
-    return deck
-
-
-def build_special_cards(eliminate_count: int = 8, protect_count: int = 8) -> list[Card]:
-    return (
-        [Card("m_1", 0, "m", "eliminate") for _ in range(eliminate_count)]
-        + [Card("m_s", 0, "m", "protect") for _ in range(protect_count)]
-    )
-
-
-def build_tarot_deck() -> list[Card]:
-    return [Card(tarot_id, 0, "t", "tarot") for tarot_id, _weight in TAROT_DEFINITIONS]
 
 
 def other_side(side: str) -> str:
@@ -1447,36 +1165,13 @@ class Game:
         if castle_id not in self.pieces:
             return set()
 
-        castle_cell = self.pieces[castle_id]
-        direction = CASTLE_DIRECTION_CELLS.get(
+        return cannon_protected_cells(
+            self.pieces[castle_id],
             self.castle_directions.get(castle_id, "nw"),
-            CASTLE_DIRECTION_CELLS["nw"],
+            self.cannon_range,
+            self.walls,
+            self.board_size,
         )
-        cells: set[tuple[int, int]] = set()
-        if self.cannon_range == 3:
-            for dx in (-1, 0, 1):
-                for dy in (-1, 0, 1):
-                    if dx == 0 and dy == 0:
-                        continue
-                    target = (castle_cell[0] + dx, castle_cell[1] + dy)
-                    if self._in_bounds(target):
-                        cells.add(target)
-        else:
-            for dx in range(self.cannon_range):
-                for dy in range(self.cannon_range):
-                    if dx == 0 and dy == 0:
-                        continue
-                    target = (
-                        castle_cell[0] + direction[0] * dx,
-                        castle_cell[1] + direction[1] * dy,
-                    )
-                    if self._in_bounds(target):
-                        cells.add(target)
-
-        return {
-            cell for cell in cells
-            if self._wall_path_clear(castle_cell, cell)
-        }
 
     def movement_mode(self, piece_id: str) -> str:
         card = self.card_under_piece(piece_id)
@@ -1497,45 +1192,17 @@ class Game:
         if not (1 <= gx <= n - 1 and 1 <= gy <= n - 1):
             raise GameError("Центр стенки должен быть внутри поля.")
 
-        if orientation == "vertical":
-            segments = [("v", gx, gy - 1), ("v", gx, gy)]
-        else:
-            segments = [("h", gx - 1, gy), ("h", gx, gy)]
-        self.walls.update(segments)
+        self.walls.update(wall_segments(point, orientation, self.board_size))
 
     def _wall_path_clear(
         self, origin: tuple[int, int], target: tuple[int, int]
     ) -> bool:
-        dx = 0 if target[0] == origin[0] else (1 if target[0] > origin[0] else -1)
-        dy = 0 if target[1] == origin[1] else (1 if target[1] > origin[1] else -1)
-        cx, cy = origin
-        while (cx, cy) != target:
-            nx, ny = cx + dx, cy + dy
-            if self._wall_blocks_step((cx, cy), (nx, ny)):
-                return False
-            cx, cy = nx, ny
-        return True
+        return wall_path_clear(self.walls, origin, target)
 
     def _wall_blocks_step(
         self, start: tuple[int, int], end: tuple[int, int]
     ) -> bool:
-        dx = end[0] - start[0]
-        dy = end[1] - start[1]
-        if dx and dy:
-            vx = max(start[0], end[0])
-            vy = max(start[1], end[1])
-            north = ("h", vx - 1, vy) in self.walls
-            south = ("h", vx, vy) in self.walls
-            west = ("v", vx, vy - 1) in self.walls
-            east = ("v", vx, vy) in self.walls
-            if dx * dy > 0:
-                return (north or east) and (south or west)
-            return (north or west) and (south or east)
-        if dx:
-            key = ("v", max(start[0], end[0]), start[1])
-        else:
-            key = ("h", start[0], max(start[1], end[1]))
-        return key in self.walls
+        return wall_blocks_step(self.walls, start, end)
 
     def movement_targets(self, piece_id: str) -> list[tuple[int, int]]:
         if piece_id not in self.pieces:

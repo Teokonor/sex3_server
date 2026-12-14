@@ -28,26 +28,26 @@ curl http://SERVER_IP:3322/health
 Ожидаемый ответ:
 
 ```json
-{"status":"ok","version":"0.6","queue":0,"games":0}
+{"status":"ok","version":"0.7","queue":0,"games":0}
 ```
 
 WebSocket для клиентов:
 
 ```text
-ws://SERVER_IP:3322/ws?token=TOKEN&version=0.6.0
+ws://SERVER_IP:3322/ws?token=TOKEN&version=0.7.0
 ```
 
 ### Версионирование
 
 Сервер хранит версию в формате `0.x` в `app/version.py` (`SERVER_VERSION`).
-Текущая версия — `0.6`. Клиент передаёт свою версию в параметре `version` при подключении
+Текущая версия — `0.7`. Клиент передаёт свою версию в параметре `version` при подключении
 к WebSocket.
 
 Если основные и минорные части версий не совпадают, сервер отправляет сообщение
 `version_mismatch` и закрывает соединение:
 
 ```text
-Версия сервера 0.6, версия клиента 0.5.0, невозможно подключиться.
+Версия сервера 0.7, версия клиента 0.6.0, невозможно подключиться.
 ```
 
 Версия сервера также возвращается в `/health` и в ответах `/auth/register`,
@@ -220,7 +220,7 @@ ws://host:3322/ws?token=<token>
 `GET /leaderboard` возвращает игроков текущего сервера по убыванию рейтинга:
 
 ```json
-{"server_version":"0.6","players":[{"username":"Alice","rating":1216}]}
+{"server_version":"0.7","players":[{"username":"Alice","rating":1216}]}
 ```
 
 ### Настройки партии
