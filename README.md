@@ -396,7 +396,16 @@ JSON с именем вида `2026-12-05 17-39-36-714 Alice vs Bob.json`. В н
 
 ```powershell
 python -m compileall app
+python -m pytest
 ```
+
+Для тестов нужны dev-зависимости из `requirements-dev.txt`:
+
+```powershell
+.\venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+```
+
+Тесты используют временную SQLite-базу и не затрагивают рабочую `sex3.db`.
 
 ## Файлы Docker
 
