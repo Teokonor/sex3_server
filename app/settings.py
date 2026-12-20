@@ -10,8 +10,8 @@ DEFAULT_SETTINGS = {
     "refill_mode": "immediate",
     "refill_delay": 4,
     "king_hp": 2,
-    "castle_hp": 5,
-    "damage_mode": "move",
+    "castle_hp": None,
+    "damage_mode": "action",
     "tarot_enabled": True,
     "board_size": 5,
     "community_slots": 5,
@@ -27,10 +27,17 @@ DEFAULT_SETTINGS = {
     "clock_control_enabled": False,
     "clock_control_move": 40,
     "clock_control_bonus": 400,
+    "lunar_cards_mode": "deck",
+    "lunar_energy": 4,
+    "hand_mode": "holdem",
+    "draw_choice_count": 4,
 }
 REFILL_MODES = ("immediate", "after_three")
 DAMAGE_MODES = ("move", "action", "both")
 TAROT_SPAWN_MODES = ("count", "per_cell")
+LUNAR_CARD_MODES = ("deck", "hand")
+HAND_MODES = ("holdem", "draw")
+DRAW_CHOICE_COUNTS = (3, 4, 5, 6)
 HP_MIN = 1
 HP_MAX_CHOICE = 10
 COMMUNITY_SLOTS_OPTIONS = (5, 6, 7)
@@ -183,13 +190,31 @@ def normalize_settings(raw: object) -> dict:
             settings["clock_control_bonus"] = _normalize_clock_int(
                 raw["clock_control_bonus"], DEFAULT_SETTINGS["clock_control_bonus"], 0, 3600
             )
+        lunar_mode = raw.get("lunar_cards_mode")
+        if lunar_mode in LUNAR_CARD_MODES:
+            settings["lunar_cards_mode"] = lunar_mode
+        if "lunar_energy" in raw:
+            settings["lunar_energy"] = _normalize_clock_int(
+                raw["lunar_energy"], DEFAULT_SETTINGS["lunar_energy"], 0, 20
+            )
+        hand_mode = raw.get("hand_mode")
+        if hand_mode in HAND_MODES:
+            settings["hand_mode"] = hand_mode
+        if "draw_choice_count" in raw:
+            settings["draw_choice_count"] = _normalize_choice(
+                raw["draw_choice_count"],
+                DRAW_CHOICE_COUNTS,
+                DEFAULT_SETTINGS["draw_choice_count"],
+            )
     return settings
 
 
 def settings_error(settings: dict) -> str:
     board_size = int(settings["board_size"])
     required = board_size * board_size + 8
-    available = 52 + int(settings["eliminate_count"]) + int(settings["protect_count"])
+    available = 52
+    if settings.get("lunar_cards_mode", "deck") == "deck":
+        available += int(settings["eliminate_count"]) + int(settings["protect_count"])
     if available < required:
         return (
             f"Некорректные настройки: для поля {board_size}×{board_size} нужно "

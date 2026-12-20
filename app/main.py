@@ -38,7 +38,16 @@ class ClientSession:
     user_id: str | None = None
     queued: bool = False
     queue_role: str | None = None
+    private_code: str | None = None
     settings: dict = field(default_factory=dict)
+
+
+@dataclass
+class PrivateRoom:
+    code: str
+    creator: ClientSession
+    settings: dict
+    created_at: datetime = field(default_factory=datetime.now)
 
 
 @dataclass
@@ -52,11 +61,14 @@ class GameRoom:
     replay_saved: bool = False
     ratings_applied: bool = False
     timer_task: asyncio.Task | None = None
+    private_code: str | None = None
 
 
 sessions: dict[int, ClientSession] = {}
 waiting_creators: list[ClientSession] = []
 waiting_finders: list[ClientSession] = []
+waiting_private: dict[str, PrivateRoom] = {}
+private_games: dict[str, str] = {}
 games: dict[str, GameRoom] = {}
 state_lock = asyncio.Lock()
 turn_lock = asyncio.Lock()
@@ -161,8 +173,20 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     message.get("settings"),
                     message.get("nickname"),
                 )
+            elif message_type == "create_private_match":
+                await _handle_create_private_match(
+                    session,
+                    message.get("settings"),
+                    message.get("nickname"),
+                )
             elif message_type == "find_match":
                 await _handle_find_match(session, message.get("nickname"))
+            elif message_type == "join_private":
+                await _handle_join_private(
+                    session,
+                    message.get("code"),
+                    message.get("nickname"),
+                )
             elif message_type == "cancel_search":
                 await _handle_cancel_search(session)
             elif message_type == "resign":
@@ -248,6 +272,44 @@ async def _handle_create_match(
         await _send(session, {"type": "searching", "role": "creator"})
 
 
+async def _handle_create_private_match(
+    session: ClientSession,
+    raw_settings: object,
+    nickname: object = None,
+) -> None:
+    """Создатель получает шестизначный код и ждёт игрока с этим кодом."""
+    if nickname is not None and not session.user_id:
+        session.nickname = str(nickname)
+    normalized = normalize_settings(raw_settings)
+    error = settings_error(normalized)
+    if error:
+        await _send(session, {"type": "error", "message": error})
+        return
+
+    opponent_to_notify: ClientSession | None = None
+    code = ""
+    async with state_lock:
+        if session.game_id is not None:
+            opponent_to_notify = _detach_from_game_locked(session)
+
+        _remove_from_queues_locked(session)
+        session.settings = normalized
+        code = _generate_private_code_locked()
+        waiting_private[code] = PrivateRoom(
+            code=code,
+            creator=session,
+            settings=normalized,
+        )
+        session.private_code = code
+        session.queued = True
+        session.queue_role = "private"
+
+    if opponent_to_notify is not None:
+        await _send(opponent_to_notify, {"type": "opponent_left"})
+
+    await _send(session, {"type": "private_room_created", "code": code})
+
+
 async def _handle_find_match(session: ClientSession, nickname: object = None) -> None:
     """Игрок ищет уже созданный и ожидающий матч."""
     if nickname is not None and not session.user_id:
@@ -294,6 +356,75 @@ async def _handle_find_match(session: ClientSession, nickname: object = None) ->
         await _send(session, {"type": "searching", "role": "finder"})
 
 
+async def _handle_join_private(
+    session: ClientSession,
+    raw_code: object,
+    nickname: object = None,
+) -> None:
+    """Подключает игрока к ожидающей закрытой комнате по коду."""
+    if nickname is not None and not session.user_id:
+        session.nickname = str(nickname)
+    code = str(raw_code).strip() if raw_code is not None else ""
+    if len(code) != 6 or not code.isdigit():
+        code = ""
+
+    opponent_to_notify: ClientSession | None = None
+    match_pairs: list[tuple[ClientSession, str]] = []
+    room_for_match: GameRoom | None = None
+    error_message = ""
+
+    async with state_lock:
+        if session.game_id is not None:
+            opponent_to_notify = _detach_from_game_locked(session)
+        _remove_from_queues_locked(session)
+
+        private = waiting_private.get(code) if code else None
+        if private is not None:
+            if private.creator is session:
+                error_message = "Нельзя подключиться к собственной комнате."
+            else:
+                waiting_private.pop(code, None)
+                creator = private.creator
+                creator.private_code = None
+                _remove_from_queues_locked(creator)
+                room_for_match = _create_match_locked(
+                    creator,
+                    session,
+                    private.settings,
+                    private_code=code,
+                )
+                match_pairs = [
+                    (creator, creator.side or "white"),
+                    (session, session.side or "black"),
+                ]
+        elif code and code in private_games:
+            room = games.get(private_games.get(code, ""))
+            if room is not None and not room.game.game_over:
+                error_message = "в этой комнате уже идёт игра"
+            else:
+                private_games.pop(code, None)
+                error_message = "комнаты с таким номером не существует"
+        else:
+            error_message = "комнаты с таким номером не существует"
+
+    if opponent_to_notify is not None:
+        await _send(opponent_to_notify, {"type": "opponent_left"})
+
+    if room_for_match is not None:
+        for player, side in match_pairs:
+            await _send(
+                player,
+                {
+                    "type": "match_found",
+                    "state": room_for_match.game.state_for(side),
+                },
+            )
+        return
+
+    if error_message:
+        await _send(session, {"type": "error", "message": error_message})
+
+
 async def _handle_cancel_search(session: ClientSession) -> None:
     opponent_to_notify: ClientSession | None = None
     async with state_lock:
@@ -338,6 +469,7 @@ async def _handle_resign(session: ClientSession) -> None:
         )
 
         # Завершённый матч больше не нужен: игрок вышел, соперник может искать новый.
+        _release_private_code_locked(room)
         games.pop(room.room_id, None)
         for player in room.sessions.values():
             player.game_id = None
@@ -361,7 +493,17 @@ async def _handle_action_locked(session: ClientSession, message: dict) -> None:
         await _send(session, {"type": "error", "message": "Матч не найден."})
         return
 
-    if room.game.sync_clock():
+    if room.game.phase == "draw":
+        if room.game._sync_draw_timer():
+            _finalize_draw_timeout_locked(room)
+            payloads = {
+                side: room.game.state_for(side)
+                for side in room.sessions
+            }
+            for side, player in list(room.sessions.items()):
+                await _send(player, {"type": "state", "state": payloads[side]})
+            return
+    elif room.game.sync_clock():
         loser = room.game.current_player
         _record_room_action(
             room,
@@ -379,7 +521,12 @@ async def _handle_action_locked(session: ClientSession, message: dict) -> None:
 
     action = message.get("action")
     try:
-        if action == "move":
+        if action == "draw_toggle":
+            index = int(message.get("index", -1))
+            room.game.draw_toggle(session.side, index)
+        elif action == "draw_confirm":
+            room.game.draw_confirm(session.side)
+        elif action == "move":
             piece = str(message.get("piece", ""))
             target_raw = message.get("to")
             if not isinstance(target_raw, list) or len(target_raw) != 2:
@@ -441,6 +588,7 @@ def _create_match_locked(
     creator: ClientSession,
     finder: ClientSession,
     settings: dict,
+    private_code: str | None = None,
 ) -> GameRoom:
     sides = ["white", "black"]
     random.shuffle(sides)
@@ -466,13 +614,24 @@ def _create_match_locked(
         game=Game(settings=settings, nicknames=nicknames, ratings=ratings),
         sessions={creator.side: creator, finder.side: finder},
         started_at=datetime.now(),
+        private_code=private_code,
     )
-    room.initial_state = room.game.state_for("white")
+    room.initial_state = room.game.state_for("white", replay=True)
     creator.game_id = room_id
     finder.game_id = room_id
     games[room_id] = room
+    if private_code:
+        private_games[private_code] = room_id
     room.timer_task = asyncio.create_task(_room_timer_loop(room))
     return room
+
+
+def _generate_private_code_locked() -> str:
+    for _ in range(1000):
+        code = f"{random.randrange(1_000_000):06d}"
+        if code not in waiting_private and code not in private_games:
+            return code
+    raise RuntimeError("Не удалось сгенерировать код комнаты.")
 
 
 def _remove_from_queues_locked(session: ClientSession) -> None:
@@ -481,8 +640,18 @@ def _remove_from_queues_locked(session: ClientSession) -> None:
             queue.remove(session)
         except ValueError:
             pass
+    if session.private_code:
+        private = waiting_private.get(session.private_code)
+        if private is not None and private.creator is session:
+            waiting_private.pop(session.private_code, None)
+        session.private_code = None
     session.queued = False
     session.queue_role = None
+
+
+def _release_private_code_locked(room: GameRoom) -> None:
+    if room.private_code and private_games.get(room.private_code) == room.room_id:
+        private_games.pop(room.private_code, None)
 
 
 def _record_room_action(
@@ -504,12 +673,26 @@ def _record_room_action(
         "nickname": room.game.nicknames.get(side, ""),
         "action": action,
         "payload": payload,
-        "state": room.game.state_for("white"),
+        "state": room.game.state_for("white", replay=True),
     })
     if room.game.game_over:
         _apply_room_ratings(room)
-        room.events[-1]["state"] = room.game.state_for("white")
+        room.events[-1]["state"] = room.game.state_for("white", replay=True)
         _persist_replay(room)
+        _release_private_code_locked(room)
+
+
+def _finalize_draw_timeout_locked(room: GameRoom) -> bool:
+    if room.game.game_over or room.game.phase != "draw":
+        return False
+    room.game._finalize_draw_selection()
+    _record_room_action(
+        room,
+        "",
+        "draw_timeout",
+        {"type": "action", "action": "draw_timeout"},
+    )
+    return True
 
 
 def _apply_room_ratings(room: GameRoom) -> None:
@@ -587,6 +770,7 @@ async def _room_timer_loop(room: GameRoom) -> None:
         while True:
             await asyncio.sleep(0.5)
             timed_out = False
+            draw_finished = False
             payloads: dict[str, dict] = {}
             clock_payload: dict = {}
             async with turn_lock:
@@ -594,21 +778,36 @@ async def _room_timer_loop(room: GameRoom) -> None:
                     return
                 if room.game.game_over:
                     return
-                timed_out = room.game.sync_clock()
-                if timed_out:
-                    loser = room.game.current_player
-                    _record_room_action(
-                        room,
-                        loser,
-                        "timeout",
-                        {"type": "action", "action": "timeout"},
-                    )
-                    payloads = {
-                        side: room.game.state_for(side)
-                        for side in room.sessions
-                    }
+                if room.game.phase == "draw":
+                    if room.game._sync_draw_timer():
+                        draw_finished = _finalize_draw_timeout_locked(room)
+                        payloads = {
+                            side: room.game.state_for(side)
+                            for side in room.sessions
+                        }
+                    else:
+                        clock_payload = room.game.clock_payload()
                 else:
-                    clock_payload = room.game.clock_payload()
+                    timed_out = room.game.sync_clock()
+                    if timed_out:
+                        loser = room.game.current_player
+                        _record_room_action(
+                            room,
+                            loser,
+                            "timeout",
+                            {"type": "action", "action": "timeout"},
+                        )
+                        payloads = {
+                            side: room.game.state_for(side)
+                            for side in room.sessions
+                        }
+                    else:
+                        clock_payload = room.game.clock_payload()
+
+            if draw_finished:
+                for side, player in list(room.sessions.items()):
+                    await _send(player, {"type": "state", "state": payloads[side]})
+                continue
 
             if timed_out:
                 for side, player in list(room.sessions.items()):
@@ -628,10 +827,11 @@ def _detach_from_game_locked(session: ClientSession) -> ClientSession | None:
     opponent_session: ClientSession | None = None
 
     if room is not None:
+        _release_private_code_locked(room)
         for side, player in room.sessions.items():
             player.game_id = None
             player.side = None
-            if player is not session:
+            if player is not session and not room.game.game_over:
                 opponent_session = player
 
     session.game_id = None

@@ -70,6 +70,12 @@ def describe_settings(settings: dict) -> str:
         f"Дальность пушки: {cannon_text}.",
         f"Карт ликвидации: {int(settings.get('eliminate_count', 8))}.",
         f"Карт защиты: {int(settings.get('protect_count', 8))}.",
+        (
+            "Карты в руке: дро, "
+            f"{int(settings.get('draw_choice_count', 4))} карт на выбор, затем 2 в руку."
+            if settings.get("hand_mode") == "draw"
+            else "Карты в руке: холдем, по 2 карты сразу."
+        ),
         f"Таймер: {int(settings.get('clock_start', 900)) // 60} мин + {int(settings.get('clock_increment', 10))} сек за ход.",
         (
             f"Контроль на {int(settings.get('clock_control_move', 40))}-м ходу: "

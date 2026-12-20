@@ -46,7 +46,7 @@ def reset_board(g: Game) -> None:
 
 
 def wall_game(cannon_range: int = 2) -> Game:
-    g = game_with(cannon_range=cannon_range, refill_delay=2)
+    g = game_with(cannon_range=cannon_range, refill_delay=2, castle_hp=5)
     reset_board(g)
     g.pieces["white_king"] = (0, 3)
     g.pieces["black_castle"] = (0, 3) if cannon_range == 3 else (3, 0)
@@ -76,6 +76,47 @@ def test_initial_state_and_public_hands() -> None:
     assert black["opponent_hand"] == [c.to_dict() for c in g.hands["white"]]
     assert white["hands_public"] is True
     assert white["settings"]["board_size"] == 5
+
+
+def test_card_rank_chess_movement_mapping() -> None:
+    g = game_with()
+    reset_board(g)
+    g.board = [None] * (g.board_size * g.board_size)
+    g.pieces = {"white_king": (2, 2)}
+    g.walls.clear()
+    expected_modes = {
+        11: "knight",
+        12: "queen",
+        13: "bishop",
+        14: "rook",
+    }
+    for rank, mode in expected_modes.items():
+        g.board[g._cell_index((2, 2))] = card(rank)
+        assert g.movement_mode("white_king") == mode
+
+    # Валет — конь.
+    g.board[g._cell_index((2, 2))] = card(11)
+    knight_targets = set(g.movement_targets("white_king"))
+    assert (1, 0) in knight_targets and (4, 3) in knight_targets
+    assert (2, 4) not in knight_targets
+
+    # Дама — ферзь: и прямые, и диагональные направления.
+    g.board[g._cell_index((2, 2))] = card(12)
+    queen_targets = set(g.movement_targets("white_king"))
+    assert (2, 4) in queen_targets and (4, 2) in queen_targets
+    assert (4, 4) in queen_targets and (0, 0) in queen_targets
+
+    # Король — слон: только диагонали.
+    g.board[g._cell_index((2, 2))] = card(13)
+    bishop_targets = set(g.movement_targets("white_king"))
+    assert (4, 4) in bishop_targets and (0, 0) in bishop_targets
+    assert (2, 4) not in bishop_targets and (4, 2) not in bishop_targets
+
+    # Туз — ладья: только прямые линии.
+    g.board[g._cell_index((2, 2))] = card(14)
+    rook_targets = set(g.movement_targets("white_king"))
+    assert (2, 4) in rook_targets and (4, 2) in rook_targets
+    assert (4, 4) not in rook_targets and (0, 0) not in rook_targets
 
 
 def test_settings_normalization_and_validation() -> None:
@@ -472,10 +513,10 @@ def test_no_pieces_draw_and_version_rules() -> None:
     g.skip("white")
     assert g.game_over and g.result["winner"] == "draw"
 
-    assert SERVER_VERSION == "0.8"
-    assert versions_compatible("0.8", "0.8.0")
-    assert versions_compatible("0.8", "0.8.9")
-    assert not versions_compatible("0.8", "0.7.0")
-    assert not versions_compatible("0.8", "0.9.0")
-    assert not versions_compatible("0.8", "")
-    assert "0.8" in version_text("0.8", "0.7.0")
+    assert SERVER_VERSION == "0.9"
+    assert versions_compatible("0.9", "0.9.0")
+    assert versions_compatible("0.9", "0.9.9")
+    assert not versions_compatible("0.9", "0.8.0")
+    assert not versions_compatible("0.9", "0.10.0")
+    assert not versions_compatible("0.9", "")
+    assert "0.9" in version_text("0.9", "0.8.0")

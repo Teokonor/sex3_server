@@ -38,6 +38,8 @@ def isolated_state(client: TestClient):
     main_module.sessions.clear()
     main_module.waiting_creators.clear()
     main_module.waiting_finders.clear()
+    main_module.waiting_private.clear()
+    main_module.private_games.clear()
     main_module.games.clear()
     with SessionLocal() as db:
         db.execute(delete(AuthToken))
@@ -47,6 +49,8 @@ def isolated_state(client: TestClient):
     main_module.sessions.clear()
     main_module.waiting_creators.clear()
     main_module.waiting_finders.clear()
+    main_module.waiting_private.clear()
+    main_module.private_games.clear()
     main_module.games.clear()
 
 
@@ -65,5 +69,5 @@ def register(client: TestClient, username: str, password: str = "pass") -> dict:
     return response.json()
 
 
-def ws_url(token: str, version: str = "0.8.0") -> str:
+def ws_url(token: str, version: str = "0.9.0") -> str:
     return f"/ws?token={token}&version={version}"

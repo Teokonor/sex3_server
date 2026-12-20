@@ -78,24 +78,40 @@ class Game:
         self.board_size = int(self.settings["board_size"])
         self.cannon_range = int(self.settings["cannon_range"])
         self.tarot_enabled = bool(self.settings["tarot_enabled"])
+        self.lunar_cards_mode = str(self.settings["lunar_cards_mode"])
+        lunar_energy = int(self.settings["lunar_energy"])
+        self.lunar_energy = {"white": lunar_energy, "black": lunar_energy}
+        self.hand_mode = str(self.settings["hand_mode"])
+        self.draw_choice_count = int(self.settings["draw_choice_count"])
+        self.phase = "draw" if self.hand_mode == "draw" else "play"
+        self.draw_remaining = 60.0 if self.phase == "draw" else 0.0
+        self.draw_options: dict[str, list[Card]] = {"white": [], "black": []}
+        self.draw_selected: dict[str, list[int]] = {"white": [], "black": []}
+        self.draw_confirmed: dict[str, bool] = {"white": False, "black": False}
         self.discard: list[Card] = []
 
         self.deck = build_deck()
         random.shuffle(self.deck)
 
         self.hands: dict[str, list[Card]] = {"white": [], "black": []}
-        self.hands["black"].append(self.deck.pop())
-        self.hands["white"].append(self.deck.pop())
-        self.hands["black"].append(self.deck.pop())
-        self.hands["white"].append(self.deck.pop())
+        if self.hand_mode == "draw":
+            for _ in range(self.draw_choice_count):
+                self.draw_options["black"].append(self.deck.pop())
+                self.draw_options["white"].append(self.deck.pop())
+        else:
+            self.hands["black"].append(self.deck.pop())
+            self.hands["white"].append(self.deck.pop())
+            self.hands["black"].append(self.deck.pop())
+            self.hands["white"].append(self.deck.pop())
 
         # Специальные карты не раздаются на руку, но участвуют в поле и колоде.
-        self.deck.extend(
-            build_special_cards(
-                int(self.settings["eliminate_count"]),
-                int(self.settings["protect_count"]),
+        if self.lunar_cards_mode == "deck":
+            self.deck.extend(
+                build_special_cards(
+                    int(self.settings["eliminate_count"]),
+                    int(self.settings["protect_count"]),
+                )
             )
-        )
         random.shuffle(self.deck)
 
         self.tarot_deck = build_tarot_deck() if self.tarot_enabled else []
@@ -203,6 +219,16 @@ class Game:
             "clock_remaining": dict(self.clock_remaining),
             "clock_move_counts": dict(self.clock_move_counts),
             "pending_refills": dict(self.pending_refills),
+            "lunar_energy": dict(self.lunar_energy),
+            "phase": self.phase,
+            "draw_remaining": self.draw_remaining,
+            "draw_options": {
+                side: list(cards) for side, cards in self.draw_options.items()
+            },
+            "draw_selected": {
+                side: list(values) for side, values in self.draw_selected.items()
+            },
+            "draw_confirmed": dict(self.draw_confirmed),
         }
 
     def _restore_initial_state(self) -> None:
@@ -232,6 +258,24 @@ class Game:
         self.clock_move_counts = dict(snapshot["clock_move_counts"])
         self.clock_last_tick = time.monotonic()
         self.pending_refills = dict(snapshot["pending_refills"])
+        self.lunar_energy = dict(snapshot["lunar_energy"])
+        self.phase = str(snapshot.get("phase", "play"))
+        self.draw_remaining = float(snapshot.get("draw_remaining", 0.0))
+        self.draw_options = {
+            side: list(cards)
+            for side, cards in snapshot.get(
+                "draw_options", {"white": [], "black": []}
+            ).items()
+        }
+        self.draw_selected = {
+            side: list(values)
+            for side, values in snapshot.get(
+                "draw_selected", {"white": [], "black": []}
+            ).items()
+        }
+        self.draw_confirmed = dict(
+            snapshot.get("draw_confirmed", {"white": False, "black": False})
+        )
         empress = snapshot["empress"]
         self.empress = (
             {**empress, "board": list(empress["board"])} if empress is not None else None
@@ -245,9 +289,10 @@ class Game:
     # Состояние для клиента
     # ------------------------------------------------------------------
 
-    def state_for(self, side: str) -> dict:
+    def state_for(self, side: str, replay: bool = False) -> dict:
         opponent = other_side(side)
-        return {
+        draw_active = self.phase == "draw"
+        payload = {
             "you": side,
             "opponent": opponent,
             "nickname": self.nicknames.get(side, "Игрок"),
@@ -282,6 +327,8 @@ class Game:
             "cannon_range": self.cannon_range,
             "game_over": self.game_over,
             "settings": dict(self.settings),
+            "lunar_mode": self.lunar_cards_mode,
+            "lunar_energy": dict(self.lunar_energy),
             "community_auras": sorted(self.community_auras),
             "board_auras": sorted(self.board_auras),
             "active_tarots": list(self.active_tarots),
@@ -305,7 +352,39 @@ class Game:
             ),
             "clock": self.clock_payload(),
             "result": self._result_payload() if self.game_over else None,
+            "phase": self.phase,
+            "hand_mode": self.hand_mode,
+            "draw_choice_count": self.draw_choice_count,
+            "draw_options": (
+                {
+                    draw_side: [
+                        card.to_dict() for card in self.draw_options.get(draw_side, [])
+                    ]
+                    for draw_side in ("white", "black")
+                }
+                if draw_active
+                else {"white": [], "black": []}
+            ),
+            "draw_selected": (
+                list(self.draw_selected.get(side, [])) if draw_active else []
+            ),
+            "draw_confirmed": (
+                bool(self.draw_confirmed.get(side, False)) if draw_active else False
+            ),
+            "draw_remaining": (
+                max(0.0, float(self.draw_remaining)) if draw_active else 0.0
+            ),
         }
+        if replay and draw_active:
+            payload["draw_selected_by_side"] = {
+                draw_side: list(self.draw_selected.get(draw_side, []))
+                for draw_side in ("white", "black")
+            }
+            payload["draw_confirmed_by_side"] = {
+                draw_side: bool(self.draw_confirmed.get(draw_side, False))
+                for draw_side in ("white", "black")
+            }
+        return payload
 
     def _result_payload(self) -> dict | None:
         """Итоговые комбинации открыты независимо от HANDS_PUBLIC."""
@@ -336,6 +415,76 @@ class Game:
     # ------------------------------------------------------------------
     # Действия игрока
     # ------------------------------------------------------------------
+
+    def draw_toggle(self, side: str, index: int) -> None:
+        if self.game_over:
+            raise GameError("Игра уже закончена.")
+        if self.phase != "draw":
+            raise GameError("Фаза выбора карт уже завершена.")
+        if side not in ("white", "black"):
+            raise GameError("Неизвестная сторона.")
+        if self.draw_confirmed.get(side, False):
+            raise GameError("Вы уже подтвердили выбор.")
+        options = self.draw_options.get(side, [])
+        if index < 0 or index >= len(options):
+            raise GameError("Некорректная карта для выбора.")
+        selected = self.draw_selected[side]
+        if index in selected:
+            selected.remove(index)
+        else:
+            if len(selected) >= 2:
+                raise GameError("Можно выбрать не более двух карт.")
+            selected.append(index)
+
+    def draw_confirm(self, side: str) -> None:
+        if self.game_over:
+            raise GameError("Игра уже закончена.")
+        if self.phase != "draw":
+            raise GameError("Фаза выбора карт уже завершена.")
+        if side not in ("white", "black"):
+            raise GameError("Неизвестная сторона.")
+        if self.draw_confirmed.get(side, False):
+            raise GameError("Вы уже подтвердили выбор.")
+        if len(self.draw_selected.get(side, [])) != 2:
+            raise GameError("Для подтверждения выберите ровно две карты.")
+        self.draw_confirmed[side] = True
+        if all(self.draw_confirmed.values()):
+            self._finalize_draw_selection()
+
+    def _finalize_draw_selection(self) -> None:
+        if self.phase != "draw":
+            return
+        for side in ("white", "black"):
+            options = self.draw_options.get(side, [])
+            chosen: list[int] = []
+            for index in self.draw_selected.get(side, []):
+                if 0 <= index < len(options) and index not in chosen and len(chosen) < 2:
+                    chosen.append(index)
+            remaining = [i for i in range(len(options)) if i not in chosen]
+            random.shuffle(remaining)
+            while len(chosen) < 2 and remaining:
+                chosen.append(remaining.pop())
+            self.hands[side] = [options[i] for i in chosen]
+            chosen_set = set(chosen)
+            for index, card in enumerate(options):
+                if index not in chosen_set:
+                    self.discard.append(card)
+        self.phase = "play"
+        self.draw_remaining = 0.0
+        self.draw_selected = {"white": [], "black": []}
+        self.draw_confirmed = {"white": False, "black": False}
+        self.draw_options = {"white": [], "black": []}
+        self.clock_last_tick = time.monotonic()
+        self.initial_snapshot = self._snapshot_state()
+
+    def _sync_draw_timer(self) -> bool:
+        if self.game_over or self.phase != "draw":
+            return False
+        now = time.monotonic()
+        elapsed = max(0.0, now - self.clock_last_tick)
+        self.clock_last_tick = now
+        self.draw_remaining = max(0.0, self.draw_remaining - elapsed)
+        return self.draw_remaining <= 0.0
 
     def move(self, side: str, piece_id: str, target: tuple[int, int]) -> None:
         self._ensure_turn(side)
@@ -759,45 +908,56 @@ class Game:
         if king_id not in self.pieces:
             raise GameError("У вас больше нет фигуры.")
 
-        source_cell = self.pieces[king_id]
-        source_index = self._cell_index(source_cell)
-        source_card = self.board[source_index]
-        if source_card is None or source_card.kind not in ("eliminate", "protect"):
-            raise GameError("Под фигурой нет особой карты.")
+        king_cell = self.pieces[king_id]
+        hand_mode = self.lunar_cards_mode == "hand"
+        if hand_mode:
+            kind = str(payload.get("kind", ""))
+            if kind not in ("eliminate", "protect"):
+                raise GameError("Некорректная лунная карта.")
+            if int(self.lunar_energy.get(side, 0)) <= 0:
+                raise GameError("Лунная энергия закончилась.")
+            source_index = -1
+            source_card = None
+        else:
+            source_index = self._cell_index(king_cell)
+            source_card = self.board[source_index]
+            if source_card is None or source_card.kind not in ("eliminate", "protect"):
+                raise GameError("Под фигурой нет особой карты.")
+            kind = source_card.kind
 
         has_slot = "slot" in payload
         has_cell = "cell" in payload
         has_random = payload.get("random_field") is True
         if sum((has_slot, has_cell, has_random)) != 1:
-            raise GameError("Выберите одно действие особой карты.")
+            raise GameError("Выберите ровно одну цель для особой карты.")
 
         if has_random:
-            if source_card.kind != "eliminate":
-                raise GameError("Случайное удаление доступно только карте ликвидации.")
+            if kind != "eliminate":
+                raise GameError("Защиту нельзя применить случайным удалением.")
             self._eliminate_random_field(source_index)
         elif has_cell:
             cell_raw = payload.get("cell")
             if not isinstance(cell_raw, list) or len(cell_raw) != 2:
-                raise GameError("Некорректная клетка поля.")
+                raise GameError("Некорректная целевая клетка.")
             cell = (int(cell_raw[0]), int(cell_raw[1]))
             if not self._in_bounds(cell):
                 raise GameError("Клетка за пределами поля.")
             index = self._cell_index(cell)
-            if index == source_index:
-                raise GameError("Нельзя выбрать карту под своей фигурой.")
+            if not hand_mode and index == source_index:
+                raise GameError("Нельзя выбрать карту под фигурой.")
             target_card = self.board[index]
             if target_card is None:
                 raise GameError("На выбранной клетке нет карты.")
 
-            if source_card.kind == "protect":
+            if kind == "protect":
                 if index in self.board_auras:
                     raise GameError("Эта карта уже защищена.")
                 self.board_auras.add(index)
             else:
                 if index not in self.board_auras:
                     raise GameError(
-                        "Можно снять щит с карты на поле. Незащищённую карту "
-                        "на поле можно удалить только случайным выбором."
+                        "Удалить с поля можно только защищённую карту. "
+                        "Для обычных карт используйте случайное удаление трёх."
                     )
                 self.board_auras.remove(index)
         else:
@@ -813,7 +973,7 @@ class Game:
             if target_card is None:
                 raise GameError("В выбранной общей ячейке нет карты.")
 
-            if source_card.kind == "protect":
+            if kind == "protect":
                 if slot in self.community_auras:
                     raise GameError("Эта карта уже защищена.")
                 self.community_auras.add(slot)
@@ -825,10 +985,14 @@ class Game:
                     self.community[slot] = None
                     self.community_auras.discard(slot)
 
-        self.discard.append(source_card)
-        self.board[source_index] = None
-        self.board_auras.discard(source_index)
-        self._damage_for_card_action(side, source_cell)
+        if hand_mode:
+            self.lunar_energy[side] = max(0, int(self.lunar_energy.get(side, 0)) - 1)
+        else:
+            self.discard.append(source_card)
+            self.board[source_index] = None
+            self.board_auras.discard(source_index)
+
+        self._damage_for_card_action(side, king_cell)
         self._advance_turn()
 
     def _eliminate_random_field(self, source_index: int) -> None:
@@ -1037,10 +1201,14 @@ class Game:
             "control_enabled": self.clock_control_enabled,
             "control_move": self.clock_control_move,
             "control_bonus": self.clock_control_bonus,
+            "phase": self.phase,
+            "draw_remaining": max(0.0, float(self.draw_remaining)),
         }
 
     def sync_clock(self) -> bool:
         if self.game_over:
+            return False
+        if self.phase == "draw":
             return False
         now = time.monotonic()
         if self.empress is not None and self.empress.get("active"):
@@ -1074,6 +1242,8 @@ class Game:
     def _ensure_turn(self, side: str) -> None:
         if self.game_over:
             raise GameError("Игра уже закончена.")
+        if self.phase != "play":
+            raise GameError("Сначала выберите карты.")
         if self.empress is not None and self.empress.get("active"):
             raise GameError("Сейчас идёт партия в крестики-нолики.")
         if side != self.current_player:
@@ -1195,9 +1365,9 @@ class Game:
             return "adjacent"
         return {
             11: "knight",
-            12: "bishop",
-            13: "rook",
-            14: "queen",
+            12: "queen",
+            13: "bishop",
+            14: "rook",
         }.get(card.rank, "adjacent")
 
     def _place_wall(self, point: tuple[int, int], orientation: str) -> None:
@@ -1259,6 +1429,8 @@ class Game:
     def has_any_action(self, side: str) -> bool:
         if not self.has_pieces(side):
             return False
+        if self._has_lunar_action(side):
+            return True
         if f"{side}_castle" in self.pieces and self.cannon_range == 2:
             return True
         if self.can_collect_for(side):
@@ -1267,6 +1439,18 @@ class Game:
             if piece_id in self.pieces and self.movement_targets(piece_id):
                 return True
         return False
+
+    def _has_lunar_action(self, side: str) -> bool:
+        if self.lunar_cards_mode != "hand":
+            return False
+        if int(self.lunar_energy.get(side, 0)) <= 0:
+            return False
+        if f"{side}_king" not in self.pieces:
+            return False
+        return (
+            any(card is not None for card in self.board)
+            or any(card is not None for card in self.community)
+        )
 
     def can_collect_for(self, side: str) -> bool:
         king_id = f"{side}_king"
