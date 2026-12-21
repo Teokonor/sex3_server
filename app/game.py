@@ -12,6 +12,7 @@ from .board import (
     ROOK_DIRECTIONS,
     WALL_ORIENTATIONS,
     cannon_protected_cells,
+    hanged_man_wall_segments,
     wall_blocks_step,
     wall_path_clear,
     wall_segments,
@@ -638,10 +639,10 @@ class Game:
                 "Правила изменены картой Judgement: мгновенная победа.",
             )
             return "stop"
-        if effect in ("hanged_man", "star", "moon", "world"):
+        if effect in ("star", "moon", "world"):
             return "advance"
         if effect in (
-            "chariot", "wheel", "strength", "devil", "sun", "tower",
+            "chariot", "wheel", "strength", "devil", "sun", "tower", "hanged_man",
         ):
             if effect == "strength" and not self._has_strength_target():
                 return "advance"
@@ -782,6 +783,17 @@ class Game:
             point = (int(point_raw[0]), int(point_raw[1]))
             orientation = str(payload.get("orientation", "vertical"))
             self._place_wall(point, orientation)
+        elif effect == "hanged_man":
+            point_raw = payload.get("point")
+            if not isinstance(point_raw, list) or len(point_raw) != 2:
+                raise GameError("Некорректная точка области.")
+            point = (int(point_raw[0]), int(point_raw[1]))
+            segments = hanged_man_wall_segments(point, self.board_size)
+            if not segments:
+                raise GameError(
+                    "Точка должна быть внутри поля, чтобы отделить ровно 4 клетки."
+                )
+            self.walls.update(segments)
         else:
             raise GameError("Неизвестный эффект таро.")
 

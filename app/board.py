@@ -65,6 +65,27 @@ def wall_segments(point: Cell, orientation: str, board_size: int) -> list[Wall]:
     return [("h", gx - 1, gy), ("h", gx, gy)]
 
 
+def hanged_man_wall_segments(point: Cell, board_size: int) -> list[Wall]:
+    """Стенки вокруг области 2×2 с центром в точке между клетками.
+
+    Точка должна быть строго внутри поля: 1 <= gx, gy <= board_size - 1.
+    Стороны, совпадающие с границей поля, не добавляются.
+    """
+    gx, gy = point
+    if not (1 <= gx <= board_size - 1 and 1 <= gy <= board_size - 1):
+        return []
+    segments: list[Wall] = []
+    if gy - 1 >= 1:
+        segments.extend([("h", gx - 1, gy - 1), ("h", gx, gy - 1)])
+    if gy + 1 <= board_size - 1:
+        segments.extend([("h", gx - 1, gy + 1), ("h", gx, gy + 1)])
+    if gx - 1 >= 1:
+        segments.extend([("v", gx - 1, gy - 1), ("v", gx - 1, gy)])
+    if gx + 1 <= board_size - 1:
+        segments.extend([("v", gx + 1, gy - 1), ("v", gx + 1, gy)])
+    return segments
+
+
 def cannon_protected_cells(
     castle_cell: Cell,
     direction_key: str,

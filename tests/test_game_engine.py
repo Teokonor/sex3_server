@@ -382,13 +382,74 @@ def test_sun_rejects_hand_target() -> None:
     assert g.pending_tarot is not None
 
 
-@pytest.mark.parametrize("effect", ["hanged_man", "star", "moon", "world"])
+@pytest.mark.parametrize("effect", ["star", "moon", "world"])
 def test_removed_tarots_have_no_effect(effect: str) -> None:
     g = game_with()
     reset_board(g)
     g.pending_tarot = None
     assert g._apply_tarot_effect("white", f"tarot_{effect}") == "advance"
     assert g.pending_tarot is None
+
+
+def test_hanged_man_creates_enclosed_2x2_area() -> None:
+    g = wall_game(2)
+    g.pending_tarot = None
+    assert g._apply_tarot_effect("white", "tarot_hanged_man") == "wait"
+    assert g.pending_tarot is not None
+    assert g.pending_tarot["effect"] == "hanged_man"
+    g.current_player = "white"
+    g.apply_tarot_choice("white", {"point": [2, 2]})
+    assert g.pending_tarot is None
+    assert g.walls == {
+        ("h", 1, 1), ("h", 2, 1),
+        ("h", 1, 3), ("h", 2, 3),
+        ("v", 1, 1), ("v", 1, 2),
+        ("v", 3, 1), ("v", 3, 2),
+    }
+
+    # В углу две стороны совпадают с границей поля — добавляются 2 стенки.
+    g = wall_game(2)
+    g.current_player = "white"
+    g.pending_tarot = {"side": "white", "effect": "hanged_man"}
+    g.walls.clear()
+    g.apply_tarot_choice("white", {"point": [1, 1]})
+    assert g.walls == {
+        ("h", 0, 2), ("h", 1, 2),
+        ("v", 2, 0), ("v", 2, 1),
+    }
+
+    # У края, но не в углу — 3 стенки.
+    g = wall_game(2)
+    g.current_player = "white"
+    g.pending_tarot = {"side": "white", "effect": "hanged_man"}
+    g.walls.clear()
+    g.apply_tarot_choice("white", {"point": [2, 1]})
+    assert g.walls == {
+        ("h", 1, 2), ("h", 2, 2),
+        ("v", 1, 0), ("v", 1, 1),
+        ("v", 3, 0), ("v", 3, 1),
+    }
+
+    # Точка на границе поля запрещена: нельзя отделить меньше 4 клеток.
+    for bad_point in ([0, 1], [5, 2], [2, 0], [3, 5]):
+        g = wall_game(2)
+        g.current_player = "white"
+        g.pending_tarot = {"side": "white", "effect": "hanged_man"}
+        g.walls.clear()
+        with pytest.raises(GameError):
+            g.apply_tarot_choice("white", {"point": bad_point})
+        assert g.walls == set()
+        assert g.pending_tarot is not None
+
+    # Существующие стенки могут пересекаться и совпадать с новыми.
+    g = wall_game(2)
+    g.current_player = "white"
+    g.pending_tarot = {"side": "white", "effect": "hanged_man"}
+    g.walls = {("v", 2, 2), ("h", 2, 2), ("v", 3, 1)}
+    g.apply_tarot_choice("white", {"point": [2, 2]})
+    assert ("v", 2, 2) in g.walls and ("h", 2, 2) in g.walls
+    assert ("v", 3, 1) in g.walls
+    assert len(g.walls) == 10
 
 
 def test_strength_can_increase_or_decrease() -> None:
@@ -452,9 +513,9 @@ def test_tarot_weights_match_new_distribution() -> None:
     assert TAROT_WEIGHTS["tarot_judgement"] == 0.1
     assert TAROT_WEIGHTS["tarot_strength"] == 10.0
     assert TAROT_WEIGHTS["tarot_sun"] == 10.0
-    assert TAROT_WEIGHTS["tarot_tower"] == 15.0
-    assert TAROT_WEIGHTS["tarot_chariot"] == 21.0
-    assert TAROT_WEIGHTS["tarot_hanged_man"] == 0.0
+    assert TAROT_WEIGHTS["tarot_tower"] == 14.0
+    assert TAROT_WEIGHTS["tarot_chariot"] == 20.0
+    assert TAROT_WEIGHTS["tarot_hanged_man"] == 2.0
     assert TAROT_WEIGHTS["tarot_star"] == 0.0
     assert TAROT_WEIGHTS["tarot_moon"] == 0.0
     assert TAROT_WEIGHTS["tarot_world"] == 0.0
