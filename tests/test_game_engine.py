@@ -352,18 +352,25 @@ def test_random_field_elimination_and_refill_modes() -> None:
         assert g.board[g._cell_index(cell)] is not None
 
 
-def test_strength_rejects_hand_target() -> None:
+def test_star_rejects_hand_and_board_targets() -> None:
     g = game_with()
     reset_board(g)
     g.hands["white"] = [card(5)]
+    g.board[g._cell_index((0, 0))] = card(6)
+    g.community[0] = card(8)
     g.pending_tarot = {
         "side": "white",
-        "effect": "strength",
-        "tarot_id": "tarot_strength",
+        "effect": "star",
+        "tarot_id": "tarot_star",
     }
     with pytest.raises(GameError):
-        g.apply_tarot_choice("white", {"target": "hand", "index": 0})
+        g.apply_tarot_choice("white", {"target": "hand", "index": 0, "delta": 1})
+    with pytest.raises(GameError):
+        g.apply_tarot_choice(
+            "white", {"target": "board", "cell": [0, 0], "delta": 1}
+        )
     assert g.hands["white"][0].rank == 5
+    assert g.board[g._cell_index((0, 0))].rank == 6
     assert g.pending_tarot is not None
 
 
@@ -380,15 +387,6 @@ def test_sun_rejects_hand_target() -> None:
         g.apply_tarot_choice("white", {"target": "hand", "index": 0})
     assert g.hands["white"][0].rank == 5
     assert g.pending_tarot is not None
-
-
-@pytest.mark.parametrize("effect", ["star", "moon", "world"])
-def test_removed_tarots_have_no_effect(effect: str) -> None:
-    g = game_with()
-    reset_board(g)
-    g.pending_tarot = None
-    assert g._apply_tarot_effect("white", f"tarot_{effect}") == "advance"
-    assert g.pending_tarot is None
 
 
 def test_hanged_man_creates_enclosed_2x2_area() -> None:
@@ -452,25 +450,156 @@ def test_hanged_man_creates_enclosed_2x2_area() -> None:
     assert len(g.walls) == 10
 
 
-def test_strength_can_increase_or_decrease() -> None:
+def test_star_changes_only_community_card_ranks() -> None:
     g = game_with()
     reset_board(g)
     g.board[g._cell_index((0, 0))] = card(5)
     g.community[0] = card(8)
-    g.pending_tarot = {"side": "white", "effect": "strength"}
+    g.pending_tarot = {"side": "white", "effect": "star"}
     g.apply_tarot_choice(
         "white",
-        {"target": "board", "cell": [0, 0], "delta": -1},
+        {"target": "community", "slot": 0, "delta": -1},
     )
-    assert g.board[g._cell_index((0, 0))].rank == 4
+    assert g.community[0].rank == 7
+    assert g.board[g._cell_index((0, 0))].rank == 5
+    assert g.pending_tarot is None
 
-    g.current_player = "white"
-    g.pending_tarot = {"side": "white", "effect": "strength"}
-    g.apply_tarot_choice(
-        "white",
-        {"target": "community", "slot": 0, "delta": 1},
+
+def test_moon_discards_one_field_card_with_restrictions() -> None:
+    g = game_with(refill_mode="immediate", refill_delay=4)
+    reset_board(g)
+    # Нельзя сбросить пустую клетку.
+    g.pending_tarot = {"side": "white", "effect": "moon"}
+    with pytest.raises(GameError):
+        g.apply_tarot_choice("white", {"cell": [0, 0]})
+    # Нельзя сбросить карту под фигурой.
+    king_cell = g.pieces["white_king"]
+    g.board[g._cell_index(king_cell)] = card(5)
+    with pytest.raises(GameError):
+        g.apply_tarot_choice("white", {"cell": [king_cell[0], king_cell[1]]})
+    # Нельзя сбросить защищённую щитом.
+    target_cell = (0, 0)
+    target_index = g._cell_index(target_cell)
+    g.board[target_index] = card(7)
+    g.board_auras.add(target_index)
+    with pytest.raises(GameError):
+        g.apply_tarot_choice("white", {"cell": [0, 0]})
+    assert g.board[target_index] is not None
+    # Обычную карту без фигуры и щита можно сбросить.
+    g.board_auras.discard(target_index)
+    g.apply_tarot_choice("white", {"cell": [0, 0]})
+    assert g.board[target_index] is None
+    assert any(card.id == "c_7" for card in g.discard)
+    assert g.pending_tarot is None
+    assert target_index in g.pending_refills
+
+
+def test_strength_heals_king_even_above_max() -> None:
+    g = game_with()
+    reset_board(g)
+    g.king_hp["white"] = 2
+    assert g._apply_tarot_effect("white", "tarot_strength") == "advance"
+    assert g.king_hp["white"] == 3
+    assert g.pending_tarot is None
+
+
+def test_temperance_activates_four_card_poker_rule() -> None:
+    from app.poker import best_hand
+
+    g = game_with()
+    reset_board(g)
+    assert g._apply_tarot_effect("white", "tarot_temperance") == "advance"
+    assert g.temperance_active is True
+    assert "tarot_temperance" in g.active_tarots
+    four_flush = [card(5, "h"), card(7, "h"), card(9, "h"), card(11, "h")]
+    hand = best_hand(four_flush, magician_active=g.temperance_active)
+    assert hand["name"] != "Нет комбинации"
+
+
+def test_magician_restarts_game_and_keeps_first_snapshot() -> None:
+    g = Game(
+        {
+            "tarot_enabled": False,
+            "hand_mode": "draw",
+            "draw_choice_count": 4,
+        }
     )
-    assert g.community[0].rank == 9
+    first_snapshot = g.initial_snapshot
+    first_options = [
+        card.id for card in first_snapshot["draw_options"]["white"]
+    ]
+    g._finalize_draw_selection()
+    g.walls.add(("v", 2, 2))
+    g.community[0] = card(8)
+    g.fool_active = True
+    g.temperance_active = True
+    assert g.phase == "play"
+
+    assert g._apply_tarot_effect("white", "tarot_magician") == "stop"
+    assert g.phase == "draw"
+    assert g.draw_remaining == 60.0
+    assert g.draw_selected == {"white": [], "black": []}
+    assert g.draw_confirmed == {"white": False, "black": False}
+    assert len(g.draw_options["white"]) == 4
+    assert g.hands == {"white": [], "black": []}
+    assert g.walls == set()
+    assert g.community == [None] * g.community_slots
+    assert g.fool_active is False
+    assert g.temperance_active is False
+    assert g.active_tarots == []
+    assert g.initial_snapshot is first_snapshot
+    assert [card.id for card in g.initial_snapshot["draw_options"]["white"]] == first_options
+
+    # После мага и выбора новых карт Hierophant возвращает первую раздачу.
+    g._finalize_draw_selection()
+    assert g._apply_tarot_effect("white", "tarot_hierophant") == "stop"
+    assert g.phase == "draw"
+    assert [card.id for card in g.draw_options["white"]] == first_options
+    assert g.draw_selected == {"white": [], "black": []}
+
+
+def test_unplayable_tarots_disable_apply_without_affecting_spawn() -> None:
+    g = game_with()
+    reset_board(g)
+    white_king_index = g._cell_index(g.pieces["white_king"])
+
+    g.board[white_king_index] = tarot("tarot_sun")
+    assert g.can_collect_for("white") is False
+    with pytest.raises(GameError):
+        g.collect("white")
+    g.board[white_king_index] = tarot("tarot_moon")
+    assert g.can_collect_for("white") is False
+    with pytest.raises(GameError):
+        g.collect("white")
+
+    # Под фигурой The Moon бесполезна, но карта в другой клетке делает её доступной.
+    assert g.can_collect_for("white") is False
+    with pytest.raises(GameError):
+        g.collect("white")
+    g.board[g._cell_index((0, 0))] = card(6)
+    assert g.can_collect_for("white") is True
+    g.board_auras.add(g._cell_index((0, 0)))
+    assert g.can_collect_for("white") is False
+    g.board_auras.discard(g._cell_index((0, 0)))
+    g.board[g._cell_index((0, 0))] = None
+
+    g.board[white_king_index] = tarot("tarot_death")
+    assert g.can_collect_for("white") is True
+    g.pieces.pop("black_king")
+    g.pieces.pop("black_castle")
+    assert g.can_collect_for("white") is False
+    with pytest.raises(GameError):
+        g.collect("white")
+
+    g.board[white_king_index] = tarot("tarot_judgement")
+    g.fool_active = False
+    assert g.can_collect_for("white") is False
+    g.fool_active = True
+    assert g.can_collect_for("white") is True
+    assert TAROT_WEIGHTS["tarot_sun"] == 9.0
+    assert TAROT_WEIGHTS["tarot_star"] == 9.0
+    assert TAROT_WEIGHTS["tarot_moon"] == 9.0
+    assert TAROT_WEIGHTS["tarot_death"] == 9.0
 
 
 def test_sun_allows_any_suit() -> None:
@@ -481,6 +610,72 @@ def test_sun_allows_any_suit() -> None:
     g.apply_tarot_choice("white", {"slot": 0, "suit": "s"})
     assert g.community[0].suit == "s"
     assert g.community[0].rank == 8
+
+
+def test_world_wins_and_judgement_resets_persistent() -> None:
+    g = game_with()
+    reset_board(g)
+    g.fool_active = True
+    g.justice_active = True
+    g.active_tarots = ["tarot_fool", "tarot_justice"]
+    g.pending_tarot = None
+    assert g._apply_tarot_effect("white", "tarot_judgement") == "wait"
+    assert g.pending_tarot is not None
+    assert g.pending_tarot["effect"] == "judgement"
+
+    with pytest.raises(GameError):
+        g.apply_tarot_choice("white", {"tarot_id": "tarot_hermit"})
+    assert g.pending_tarot is not None
+    g.apply_tarot_choice("white", {"tarot_id": "tarot_fool"})
+    assert g.fool_active is False
+    assert g.justice_active is True
+    assert "tarot_fool" not in g.active_tarots
+    assert "tarot_justice" in g.active_tarots
+    assert g.pending_tarot is None
+    assert g.current_player == "black"
+
+    g = game_with()
+    reset_board(g)
+    g.pending_tarot = None
+    assert g._apply_tarot_effect("white", "tarot_world") == "stop"
+    assert g.game_over is True
+    assert g.result is not None and g.result["winner"] == "white"
+
+
+def test_judgement_capped_at_four_on_board() -> None:
+    g = Game({"tarot_enabled": True})
+    g.tarot_deck = [tarot("tarot_judgement"), tarot("tarot_high_priestess")]
+    g.board = [None] * (g.board_size * g.board_size)
+    g.used_unique_tarots = set()
+    for index in range(3):
+        g.board[index] = tarot("tarot_judgement")
+    assert g._is_tarot_blocked("tarot_judgement") is False
+    for _ in range(20):
+        drawn = g._draw_tarot_card()
+        assert drawn is not None and drawn.id in ("tarot_judgement", "tarot_high_priestess")
+    g.board[3] = tarot("tarot_judgement")
+    assert g._is_tarot_blocked("tarot_judgement") is True
+    for _ in range(20):
+        drawn = g._draw_tarot_card()
+        assert drawn is not None and drawn.id == "tarot_high_priestess"
+    g.board[3] = None
+    seen_judgement = False
+    for _ in range(100):
+        drawn = g._draw_tarot_card()
+        if drawn is not None and drawn.id == "tarot_judgement":
+            seen_judgement = True
+            break
+    assert seen_judgement
+
+
+def test_pending_refills_are_sent_in_state() -> None:
+    g = game_with()
+    reset_board(g)
+    index = g._cell_index((0, 0))
+    g.board[index] = None
+    g.pending_refills[index] = 3
+    state = g.state_for("white")
+    assert state["pending_refills"][str(index)] == 3
 
 
 def test_initial_tarot_sequence_places_one_when_first_roll_succeeds() -> None:
@@ -510,15 +705,18 @@ def test_after_three_tarot_sequence_stops_after_failure() -> None:
 def test_tarot_weights_match_new_distribution() -> None:
     assert TAROT_WEIGHTS["tarot_empress"] == 0.6
     assert TAROT_WEIGHTS["tarot_emperor"] == 0.3
-    assert TAROT_WEIGHTS["tarot_judgement"] == 0.1
-    assert TAROT_WEIGHTS["tarot_strength"] == 10.0
-    assert TAROT_WEIGHTS["tarot_sun"] == 10.0
-    assert TAROT_WEIGHTS["tarot_tower"] == 14.0
-    assert TAROT_WEIGHTS["tarot_chariot"] == 20.0
+    assert TAROT_WEIGHTS["tarot_magician"] == 2.0
+    assert TAROT_WEIGHTS["tarot_strength"] == 9.0
+    assert TAROT_WEIGHTS["tarot_temperance"] == 3.0
+    assert TAROT_WEIGHTS["tarot_sun"] == 9.0
+    assert TAROT_WEIGHTS["tarot_tower"] == 9.0
+    assert TAROT_WEIGHTS["tarot_chariot"] == 15.0
     assert TAROT_WEIGHTS["tarot_hanged_man"] == 2.0
-    assert TAROT_WEIGHTS["tarot_star"] == 0.0
-    assert TAROT_WEIGHTS["tarot_moon"] == 0.0
-    assert TAROT_WEIGHTS["tarot_world"] == 0.0
+    assert TAROT_WEIGHTS["tarot_star"] == 9.0
+    assert TAROT_WEIGHTS["tarot_moon"] == 9.0
+    assert TAROT_WEIGHTS["tarot_death"] == 9.0
+    assert TAROT_WEIGHTS["tarot_judgement"] == 3.0
+    assert TAROT_WEIGHTS["tarot_world"] == 0.1
     assert sum(TAROT_WEIGHTS.values()) == pytest.approx(100.0)
 
 
@@ -530,32 +728,96 @@ def test_unique_tarots_are_drawn_once() -> None:
         "tarot_emperor",
         "tarot_justice",
         "tarot_hermit",
-        "tarot_judgement",
+        "tarot_temperance",
+        "tarot_world",
     }
     g = Game({"tarot_enabled": True})
-    g.tarot_deck = [tarot("tarot_fool")]
+    g.tarot_deck = [tarot("tarot_empress")]
     g.used_unique_tarots = set()
     first = g._draw_tarot_card()
-    assert first is not None and first.id == "tarot_fool"
-    assert "tarot_fool" in g.used_unique_tarots
+    assert first is not None and first.id == "tarot_empress"
+    assert "tarot_empress" in g.used_unique_tarots
     assert g._draw_tarot_card() is None
 
-    g.tarot_deck = [tarot("tarot_fool"), tarot("tarot_high_priestess")]
-    g.used_unique_tarots = {"tarot_fool"}
+    g.tarot_deck = [tarot("tarot_empress"), tarot("tarot_high_priestess")]
+    g.used_unique_tarots = {"tarot_empress"}
     for _ in range(50):
         drawn = g._draw_tarot_card()
         assert drawn is not None and drawn.id == "tarot_high_priestess"
 
     g.board = [None] * (g.board_size * g.board_size)
-    g.debug_replace_tarot((0, 0), "tarot_justice")
-    assert "tarot_justice" in g.used_unique_tarots
-    assert TAROT_WEIGHTS["tarot_justice"] > 0
+    g.fool_active = False
+    g.used_unique_tarots = set()
+    g.debug_replace_tarot((0, 0), "tarot_fool")
+    assert "tarot_fool" not in g.used_unique_tarots
+    assert g._is_tarot_blocked("tarot_fool") is True
 
-    g.used_unique_tarots = {"tarot_fool"}
+    g.used_unique_tarots = {"tarot_empress"}
+    g.temperance_active = False
     g.initial_snapshot = g._snapshot_state()
     g.used_unique_tarots.add("tarot_magician")
     g._restore_initial_state()
-    assert g.used_unique_tarots == {"tarot_fool"}
+    assert g.used_unique_tarots == {"tarot_empress"}
+
+
+def test_persistent_tarots_return_to_pool_after_disappearing() -> None:
+    g = Game({"tarot_enabled": True})
+    g.tarot_deck = [tarot("tarot_fool"), tarot("tarot_high_priestess")]
+    g.board = [None] * (g.board_size * g.board_size)
+    g.fool_active = False
+    g.used_unique_tarots = set()
+
+    # Пока The Fool лежит на поле, он не может выпасть снова.
+    g.board[0] = tarot("tarot_fool")
+    for _ in range(30):
+        drawn = g._draw_tarot_card()
+        assert drawn is not None and drawn.id == "tarot_high_priestess"
+
+    # После исчезновения с поля карта снова доступна.
+    g.board[0] = None
+    seen_fool = False
+    for _ in range(100):
+        drawn = g._draw_tarot_card()
+        if drawn is not None and drawn.id == "tarot_fool":
+            seen_fool = True
+            break
+    assert seen_fool
+
+    # Активированный постоянный эффект тоже блокирует повторное выпадение.
+    g.fool_active = True
+    for _ in range(30):
+        drawn = g._draw_tarot_card()
+        assert drawn is not None and drawn.id == "tarot_high_priestess"
+
+    g.fool_active = False
+    g.temperance_active = True
+    g.tarot_deck = [tarot("tarot_temperance"), tarot("tarot_high_priestess")]
+    for _ in range(30):
+        drawn = g._draw_tarot_card()
+        assert drawn is not None and drawn.id == "tarot_high_priestess"
+    g.temperance_active = False
+    g._refill_field_from_pool()
+    # После сброса поля активные постоянные карты не блокируются навсегда.
+    assert g._is_tarot_blocked("tarot_temperance") is False
+
+
+def test_hierophant_is_excluded_only_on_initial_deal() -> None:
+    g = Game({"tarot_enabled": True})
+    g.tarot_deck = [tarot("tarot_hierophant"), tarot("tarot_tower")]
+    g.used_unique_tarots = set()
+    assert g._tarot_weight_for(tarot("tarot_hierophant"), False) == 0.0
+    assert g._tarot_weight_for(tarot("tarot_tower"), False) == 9.0
+    for _ in range(60):
+        drawn = g._draw_tarot_card(allow_hierophant=False)
+        assert drawn is not None and drawn.id == "tarot_tower"
+
+    seen_hierophant = False
+    for _ in range(200):
+        drawn = g._draw_tarot_card(allow_hierophant=True)
+        if drawn is not None and drawn.id == "tarot_hierophant":
+            seen_hierophant = True
+            break
+    assert seen_hierophant
 
 
 def test_no_pieces_draw_and_version_rules() -> None:
@@ -574,10 +836,10 @@ def test_no_pieces_draw_and_version_rules() -> None:
     g.skip("white")
     assert g.game_over and g.result["winner"] == "draw"
 
-    assert SERVER_VERSION == "0.9"
-    assert versions_compatible("0.9", "0.9.0")
-    assert versions_compatible("0.9", "0.9.9")
-    assert not versions_compatible("0.9", "0.8.0")
-    assert not versions_compatible("0.9", "0.10.0")
-    assert not versions_compatible("0.9", "")
-    assert "0.9" in version_text("0.9", "0.8.0")
+    assert SERVER_VERSION == "0.10"
+    assert versions_compatible("0.10", "0.10.0")
+    assert versions_compatible("0.10", "0.10.9")
+    assert not versions_compatible("0.10", "0.9.0")
+    assert not versions_compatible("0.10", "0.11.0")
+    assert not versions_compatible("0.10", "")
+    assert "0.10" in version_text("0.10", "0.9.0")

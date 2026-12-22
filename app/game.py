@@ -19,6 +19,7 @@ from .board import (
 )
 from .deck import RANK_FILE, SUIT_FILE, SUITS, build_deck, build_special_cards
 from .tarot import (
+    PERSISTENT_TAROT_IDS,
     TAROT_DEFINITIONS,
     TAROT_WEIGHTS,
     UNIQUE_TAROT_IDS,
@@ -60,9 +61,25 @@ class Game:
             "black": int(rating_data.get("black") or 1200),
         }
         self.rating_changes = {"white": 0, "black": 0}
+        self.initial_snapshot: dict = {}
+        self._setup_new_game(allow_hierophant=False)
+        self.initial_snapshot = self._snapshot_state()
+
+    def _setup_new_game(self, allow_hierophant: bool = True) -> None:
+        """Инициализирует новую партию с текущими настройками.
+
+        При Magician вызывается повторно: история матча и initial_snapshot
+        (первая раздача для Hierophant) не затрагиваются.
+        """
         self.community_slots = int(self.settings["community_slots"])
         self.refill_delay = int(self.settings["refill_delay"])
         self.pending_refills: dict[int, int] = {}
+        self.fool_active = False
+        self.justice_active = False
+        self.hermit_active = False
+        self.temperance_active = False
+        self.active_tarots: list[str] = []
+        self.pending_tarot: dict | None = None
         self.tarot_probabilities = list(self.settings["tarot_probabilities"])
         self.tarot_refill_probabilities = list(self.settings["tarot_refill_probabilities"])
         self.tarot_spawn_mode = str(self.settings["tarot_spawn_mode"])
@@ -135,7 +152,7 @@ class Game:
                 chance = self.tarot_cell_probability / 100.0
                 for cell in available_cells:
                     if random.random() < chance:
-                        card = self._draw_tarot_card()
+                        card = self._draw_tarot_card(allow_hierophant=allow_hierophant)
                         if card is not None:
                             self.board[self._cell_index(cell)] = card
             else:
@@ -146,7 +163,7 @@ class Game:
                     )
                     if random.random() >= chance:
                         break
-                    card = self._draw_tarot_card()
+                    card = self._draw_tarot_card(allow_hierophant=allow_hierophant)
                     if card is None:
                         break
                     self.board[self._cell_index(cell)] = card
@@ -177,14 +194,13 @@ class Game:
         self.game_over = False
         self.result: dict | None = None
         self.fool_active = False
-        self.magician_active = False
         self.justice_active = False
         self.hermit_active = False
+        self.temperance_active = False
         self.active_tarots: list[str] = []
         self.pending_tarot: dict | None = None
         self.walls: set[tuple[str, int, int]] = set()
         self.empress: dict | None = None
-        self.initial_snapshot = self._snapshot_state()
 
     def _snapshot_state(self) -> dict:
         return {
@@ -203,7 +219,7 @@ class Game:
             "tarot_deck": list(self.tarot_deck),
             "used_unique_tarots": set(self.used_unique_tarots),
             "fool_active": self.fool_active,
-            "magician_active": self.magician_active,
+            "temperance_active": self.temperance_active,
             "justice_active": self.justice_active,
             "hermit_active": self.hermit_active,
             "active_tarots": list(self.active_tarots),
@@ -249,7 +265,7 @@ class Game:
         self.tarot_deck = list(snapshot["tarot_deck"])
         self.used_unique_tarots = set(snapshot.get("used_unique_tarots", set()))
         self.fool_active = snapshot["fool_active"]
-        self.magician_active = snapshot.get("magician_active", False)
+        self.temperance_active = snapshot.get("temperance_active", False)
         self.justice_active = snapshot["justice_active"]
         self.hermit_active = snapshot["hermit_active"]
         self.active_tarots = list(snapshot.get("active_tarots", []))
@@ -330,11 +346,15 @@ class Game:
             "settings": dict(self.settings),
             "lunar_mode": self.lunar_cards_mode,
             "lunar_energy": dict(self.lunar_energy),
+            "pending_refills": {
+                str(index): int(remaining)
+                for index, remaining in self.pending_refills.items()
+            },
             "community_auras": sorted(self.community_auras),
             "board_auras": sorted(self.board_auras),
             "active_tarots": list(self.active_tarots),
             "fool_active": self.fool_active,
-            "magician_active": self.magician_active,
+            "temperance_active": self.temperance_active,
             "justice_active": self.justice_active,
             "hermit_active": self.hermit_active,
             "tarot_pending": (
@@ -476,7 +496,6 @@ class Game:
         self.draw_confirmed = {"white": False, "black": False}
         self.draw_options = {"white": [], "black": []}
         self.clock_last_tick = time.monotonic()
-        self.initial_snapshot = self._snapshot_state()
 
     def _sync_draw_timer(self) -> bool:
         if self.game_over or self.phase != "draw":
@@ -620,31 +639,40 @@ class Game:
             self._remember_active_tarot(tarot_id)
             return "advance"
         if effect == "magician":
-            self.magician_active = True
-            self._remember_active_tarot(tarot_id)
-            return "advance"
+            self._setup_new_game(allow_hierophant=True)
+            return "stop"
         if effect == "death":
             opponent = other_side(side)
             self._apply_damage(opponent, f"{opponent}_king")
             return "advance"
-        if effect == "temperance":
+        if effect == "strength":
             current = self.king_hp.get(side)
             if current is not None:
                 self.king_hp[side] = current + 1
             return "advance"
-        if effect == "judgement":
+        if effect == "temperance":
+            self.temperance_active = True
+            self._remember_active_tarot(tarot_id)
+            return "advance"
+        if effect == "world":
             self._force_finish(
                 side,
-                "tarot_judgement",
-                "Правила изменены картой Judgement: мгновенная победа.",
+                "tarot_world",
+                "Правила изменены картой The World: мгновенная победа.",
             )
             return "stop"
-        if effect in ("star", "moon", "world"):
-            return "advance"
+        if effect == "judgement":
+            if not self._has_active_persistent_tarot():
+                return "advance"
+            self.pending_tarot = {"side": side, "effect": "judgement", "tarot_id": tarot_id}
+            return "wait"
+        if effect == "star":
+            if not self._has_community_card_target():
+                return "advance"
         if effect in (
-            "chariot", "wheel", "strength", "devil", "sun", "tower", "hanged_man",
+            "chariot", "wheel", "star", "moon", "devil", "sun", "tower", "hanged_man",
         ):
-            if effect == "strength" and not self._has_strength_target():
+            if effect == "moon" and not self._has_moon_target():
                 return "advance"
             if effect == "sun" and not self._has_sun_target():
                 return "advance"
@@ -658,19 +686,42 @@ class Game:
             return "wait"
         return "advance"
 
-    def _has_strength_target(self) -> bool:
-        if any(card is not None and card.kind == "card" for card in self.board):
-            return True
+    def _has_community_card_target(self) -> bool:
         return any(
             card is not None and card.kind == "card" and index not in self.community_auras
             for index, card in enumerate(self.community)
         )
 
+    def _has_moon_target(self) -> bool:
+        occupied = set(self.pieces.values())
+        for index, card in enumerate(self.board):
+            if card is None or index in self.board_auras:
+                continue
+            cell = (index % self.board_size, index // self.board_size)
+            if cell not in occupied:
+                return True
+        return False
+
     def _has_sun_target(self) -> bool:
+        return self._has_community_card_target()
+
+    def _has_active_persistent_tarot(self) -> bool:
         return any(
-            card is not None and card.kind == "card" and index not in self.community_auras
-            for index, card in enumerate(self.community)
+            self._persistent_tarot_active(tarot_id)
+            for tarot_id in PERSISTENT_TAROT_IDS
         )
+
+    def tarot_playable_for_side(self, tarot_id: str, side: str) -> bool:
+        effect = tarot_id.removeprefix("tarot_")
+        if effect in ("sun", "star"):
+            return self._has_community_card_target()
+        if effect == "moon":
+            return self._has_moon_target()
+        if effect == "death":
+            return self.has_pieces(other_side(side))
+        if effect == "judgement":
+            return self._has_active_persistent_tarot()
+        return True
 
     def apply_tarot_choice(self, side: str, payload: dict) -> None:
         self._ensure_turn(side)
@@ -710,33 +761,54 @@ class Game:
             self.board[index] = hand[hand_index]
             self.board_auras.discard(index)
             hand[hand_index] = board_card
-        elif effect == "strength":
+        elif effect == "star":
             try:
                 delta = int(payload.get("delta", 1))
             except (TypeError, ValueError):
-                raise GameError("Некорректный выбор Strength.")
+                raise GameError("Некорректный выбор The Star.")
             if delta not in (1, -1):
-                raise GameError("Некорректный выбор Strength.")
+                raise GameError("Некорректный выбор The Star.")
             target = str(payload.get("target", ""))
-            if target == "board":
-                cell = self._payload_cell(payload)
-                index = self._cell_index(cell)
-                card = self.board[index]
-                if card is None or card.kind != "card":
-                    raise GameError("На выбранной клетке нет обычной карты.")
-                self.board[index] = self._adjust_card_rank(card, delta)
-            elif target == "community":
-                slot = int(payload.get("slot", -1))
-                if slot < 0 or slot >= len(self.community):
-                    raise GameError("Некорректная общая ячейка.")
-                card = self.community[slot]
-                if card is None or card.kind != "card":
-                    raise GameError("В выбранной ячейке нет обычной карты.")
-                if slot in self.community_auras:
-                    raise GameError("Защищённую карту нельзя изменить.")
-                self.community[slot] = self._adjust_card_rank(card, delta)
-            else:
-                raise GameError("Некорректная цель для эффекта таро.")
+            if target != "community":
+                raise GameError("The Star действует только на карты в столе.")
+            slot = int(payload.get("slot", -1))
+            if slot < 0 or slot >= len(self.community):
+                raise GameError("Некорректная общая ячейка.")
+            card = self.community[slot]
+            if card is None or card.kind != "card":
+                raise GameError("В выбранной ячейке нет обычной карты.")
+            if slot in self.community_auras:
+                raise GameError("Защищённую карту нельзя изменить.")
+            self.community[slot] = self._adjust_card_rank(card, delta)
+        elif effect == "moon":
+            cell = self._payload_cell(payload)
+            index = self._cell_index(cell)
+            card = self.board[index]
+            if card is None:
+                raise GameError("На выбранной клетке нет карты.")
+            if self._is_occupied(cell):
+                raise GameError("Нельзя сбросить карту, на которой стоит фигура.")
+            if index in self.board_auras:
+                raise GameError("Нельзя сбросить защищённую карту.")
+            self.discard.append(card)
+            self.board[index] = None
+            self.board_auras.discard(index)
+            self.pending_refills.pop(index, None)
+            if self.settings["refill_mode"] == "immediate":
+                self.pending_refills[index] = self.refill_delay
+        elif effect == "judgement":
+            active_id = str(payload.get("tarot_id", ""))
+            flag_name = {
+                "tarot_fool": "fool_active",
+                "tarot_justice": "justice_active",
+                "tarot_hermit": "hermit_active",
+                "tarot_temperance": "temperance_active",
+            }.get(active_id)
+            if flag_name is None or not getattr(self, flag_name, False):
+                raise GameError("Эта постоянная карта таро не активна.")
+            setattr(self, flag_name, False)
+            if active_id in self.active_tarots:
+                self.active_tarots.remove(active_id)
         elif effect == "sun":
             suit = str(payload.get("suit", ""))
             if suit not in SUITS:
@@ -911,8 +983,7 @@ class Game:
         self.pending_refills.pop(index, None)
         self.board_auras.discard(index)
         self.board[index] = Card(tarot_id, 0, "t", "tarot")
-        if tarot_id in UNIQUE_TAROT_IDS:
-            self.used_unique_tarots.add(tarot_id)
+        self._mark_tarot_drawn(tarot_id)
 
     def use_special(self, side: str, payload: dict) -> None:
         self._ensure_turn(side)
@@ -1152,20 +1223,61 @@ class Game:
         if card is not None:
             self.board[index] = card
 
-    def _draw_tarot_card(self) -> Card | None:
+    def _persistent_tarot_active(self, tarot_id: str) -> bool:
+        return {
+            "tarot_fool": self.fool_active,
+            "tarot_justice": self.justice_active,
+            "tarot_hermit": self.hermit_active,
+            "tarot_temperance": self.temperance_active,
+        }.get(tarot_id, False)
+
+    def _is_tarot_blocked(self, tarot_id: str) -> bool:
+        if tarot_id == "tarot_judgement":
+            on_board = sum(
+                1
+                for card in self.board
+                if card is not None
+                and card.kind == "tarot"
+                and card.id == "tarot_judgement"
+            )
+            return on_board >= 4
+        if tarot_id in PERSISTENT_TAROT_IDS:
+            if self._persistent_tarot_active(tarot_id):
+                return True
+            return any(
+                card is not None
+                and card.kind == "tarot"
+                and card.id == tarot_id
+                for card in self.board
+            )
+        if tarot_id in UNIQUE_TAROT_IDS:
+            return tarot_id in self.used_unique_tarots
+        return False
+
+    def _tarot_weight_for(
+        self, card: Card, allow_hierophant: bool = True
+    ) -> float:
+        if card.id == "tarot_hierophant" and not allow_hierophant:
+            return 0.0
+        if self._is_tarot_blocked(card.id):
+            return 0.0
+        return TAROT_WEIGHTS.get(card.id, 0.0)
+
+    def _mark_tarot_drawn(self, tarot_id: str) -> None:
+        if tarot_id in UNIQUE_TAROT_IDS and tarot_id not in PERSISTENT_TAROT_IDS:
+            self.used_unique_tarots.add(tarot_id)
+
+    def _draw_tarot_card(self, allow_hierophant: bool = True) -> Card | None:
         if not self.tarot_deck:
             return None
-        weights = []
-        for card in self.tarot_deck:
-            if card.id in UNIQUE_TAROT_IDS and card.id in self.used_unique_tarots:
-                weights.append(0.0)
-            else:
-                weights.append(TAROT_WEIGHTS.get(card.id, 0.0))
+        weights = [
+            self._tarot_weight_for(card, allow_hierophant)
+            for card in self.tarot_deck
+        ]
         if not any(weights):
             return None
         card = random.choices(self.tarot_deck, weights=weights, k=1)[0]
-        if card.id in UNIQUE_TAROT_IDS:
-            self.used_unique_tarots.add(card.id)
+        self._mark_tarot_drawn(card.id)
         return card
 
     def _tarot_on_board(self) -> int:
@@ -1291,13 +1403,13 @@ class Game:
             white_cards,
             flush_by_color=self.justice_active,
             skip_straight_gap=self.hermit_active,
-            magician_active=self.magician_active,
+            magician_active=self.temperance_active,
         )
         black_hand = best_hand(
             black_cards,
             flush_by_color=self.justice_active,
             skip_straight_gap=self.hermit_active,
-            magician_active=self.magician_active,
+            magician_active=self.temperance_active,
         )
         comparison = compare_scores(white_hand["score"], black_hand["score"])
         winner = "white" if comparison > 0 else ("black" if comparison < 0 else "draw")
@@ -1473,7 +1585,7 @@ class Game:
         if card is None:
             return False
         if card.kind == "tarot":
-            return True
+            return self.tarot_playable_for_side(card.id, side)
         if self.all_slots_filled():
             return False
         return any(slot is None for slot in self.community)

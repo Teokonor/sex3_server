@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from app import main as main_module
 from app import replays
 from app.game import Game, GameError
+from app.poker import Card
 from app.settings import normalize_settings
 from tests.conftest import register, ws_url
 from tests.test_ws import close_pair, connect_pair, receive_until, start_match
@@ -112,7 +113,8 @@ def test_draw_selection_toggle_limit_and_confirm() -> None:
         white_options[2].id,
         black_options[1].id,
     }
-    assert g.initial_snapshot["phase"] == "play"
+    assert g.initial_snapshot["phase"] == "draw"
+    assert len(g.initial_snapshot["draw_options"]["white"]) == 3
     final = g.state_for("white")
     assert final["phase"] == "play"
     assert final["draw_options"] == {"white": [], "black": []}
@@ -272,5 +274,103 @@ def test_ws_draw_actions_and_replay_states(client: TestClient) -> None:
         )
         assert replay_states[-1]["phase"] == "play"
         assert "дро" in replay_payload["rules_text"].lower()
+    finally:
+        close_pair(ws_a, ws_b)
+
+
+def test_ws_magician_and_hierophant_restart_draw_and_replay(
+    client: TestClient,
+) -> None:
+    ws_a, ws_b, a, b, match_a, match_b = start_match(
+        client,
+        {
+            "tarot_enabled": False,
+            "hand_mode": "draw",
+            "draw_choice_count": 3,
+        },
+    )
+    try:
+        side_a = match_a["state"]["you"]
+        side_b = match_b["state"]["you"]
+        sockets = {side_a: a, side_b: b}
+        room = next(iter(main_module.games.values()))
+        original_options = {
+            side: [card.id for card in room.game.draw_options[side]]
+            for side in ("white", "black")
+        }
+
+        def receive_states() -> dict[str, dict]:
+            return {
+                side: receive_until(ws, "state")["state"]
+                for side, ws in sockets.items()
+            }
+
+        # Маг начинает игру с нуля и снова открывает фазу выбора карт.
+        room.game._finalize_draw_selection()
+        room.game.current_player = side_a
+        king_cell = room.game.pieces[f"{side_a}_king"]
+        room.game.board[room.game._cell_index(king_cell)] = Card(
+            "tarot_magician", 0, "t", "tarot"
+        )
+        sockets[side_a].send_json({"type": "action", "action": "collect"})
+        states = receive_states()
+        for side in (side_a, side_b):
+            assert states[side]["phase"] == "draw"
+            assert states[side]["hand"] == []
+            assert len(states[side]["draw_options"][side]) == 3
+
+        # Иерофант после мага возвращает первую раздачу, а не раздачу мага.
+        room.game._finalize_draw_selection()
+        room.game.current_player = side_a
+        king_cell = room.game.pieces[f"{side_a}_king"]
+        room.game.board[room.game._cell_index(king_cell)] = Card(
+            "tarot_hierophant", 0, "t", "tarot"
+        )
+        sockets[side_a].send_json({"type": "action", "action": "collect"})
+        states = receive_states()
+        for side in (side_a, side_b):
+            assert states[side]["phase"] == "draw"
+            assert [
+                card["id"] for card in states[side]["draw_options"][side]
+            ] == original_options[side]
+
+        assert len(room.events) == 2
+        assert room.events[0]["action"] == "collect"
+        assert room.events[0]["state"]["phase"] == "draw"
+        assert room.events[1]["state"]["phase"] == "draw"
+        assert [
+            card["id"]
+            for card in room.events[1]["state"]["draw_options"][side_a]
+        ] == original_options[side_a]
+
+        # История матча не сбрасывается: в повторе видны оба применения и фазы выбора.
+        replay_dir = replays.REPLAY_DIR
+        before = {
+            path
+            for path in replay_dir.rglob("*.json")
+            if path.name != "index.json"
+        }
+        sockets[side_a].send_json({"type": "resign"})
+        receive_until(sockets[side_a], "resigned")
+        receive_until(sockets[side_b], "state")
+        new_files = {
+            path
+            for path in replay_dir.rglob("*.json")
+            if path.name != "index.json"
+        } - before
+        assert len(new_files) == 1
+        replay_payload = json.loads(
+            next(iter(new_files)).read_text(encoding="utf-8")
+        )
+        assert replay_payload["initial_state"]["phase"] == "draw"
+        assert len(replay_payload["events"]) == 3
+        replay_states = replay_payload["states"]
+        assert replay_states[0]["phase"] == "draw"
+        assert replay_states[1]["phase"] == "draw"
+        assert replay_states[2]["phase"] == "draw"
+        assert [
+            card["id"] for card in replay_states[2]["draw_options"][side_a]
+        ] == original_options[side_a]
+        assert replay_states[-1]["phase"] == "draw"
     finally:
         close_pair(ws_a, ws_b)

@@ -10,7 +10,7 @@ def test_health_reports_version_and_empty_queue(client: TestClient) -> None:
     assert response.status_code == 200
     payload = response.json()
     assert payload["status"] == "ok"
-    assert payload["version"] == "0.9"
+    assert payload["version"] == "0.10"
     assert payload["queue"] == 0
     assert payload["games"] == 0
 
@@ -19,7 +19,7 @@ def test_register_login_me_logout(client: TestClient) -> None:
     registered = register(client, "auth_user")
     assert registered["user"]["username"] == "auth_user"
     assert registered["user"]["rating"] == 1200
-    assert registered["server_version"] == "0.9"
+    assert registered["server_version"] == "0.10"
     assert registered["token"]
 
     me = client.get(
@@ -93,7 +93,7 @@ def test_leaderboard_is_sorted_and_scoped(client: TestClient) -> None:
     response = client.get("/leaderboard")
     assert response.status_code == 200
     payload = response.json()
-    assert payload["server_version"] == "0.9"
+    assert payload["server_version"] == "0.10"
     names = [entry["username"] for entry in payload["players"]]
     assert names[0] == "high_rated"
     assert set(names) == {"low_rated", "high_rated", "another_player"}

@@ -28,8 +28,8 @@ def start_match(client: TestClient, settings: dict | None = None):
     ws_b = client.websocket_connect(ws_url(token_b))
     a = ws_a.__enter__()
     b = ws_b.__enter__()
-    assert receive_until(a, "hello")["server_version"] == "0.9"
-    assert receive_until(b, "hello")["server_version"] == "0.9"
+    assert receive_until(a, "hello")["server_version"] == "0.10"
+    assert receive_until(b, "hello")["server_version"] == "0.10"
     a.send_json({"type": "create_match", "settings": settings or {}})
     receive_until(a, "searching")
     b.send_json({"type": "find_match"})
@@ -48,18 +48,18 @@ def close_pair(ws_a, ws_b) -> None:
 
 def test_ws_requires_token(client: TestClient) -> None:
     with pytest.raises(WebSocketDisconnect) as error:
-        with client.websocket_connect("/ws?version=0.9.0"):
+        with client.websocket_connect("/ws?version=0.10.0"):
             pass
     assert error.value.code == 4401
 
 
 def test_ws_rejects_incompatible_version(client: TestClient) -> None:
     token = register(client, "version_user")["token"]
-    with client.websocket_connect(ws_url(token, "0.8.0")) as ws:
+    with client.websocket_connect(ws_url(token, "0.9.0")) as ws:
         message = ws.receive_json()
         assert message["type"] == "version_mismatch"
-        assert message["server_version"] == "0.9"
-        assert message["client_version"] == "0.8.0"
+        assert message["server_version"] == "0.10"
+        assert message["client_version"] == "0.9.0"
 
 
 def test_ws_matchmaking_uses_creator_settings(client: TestClient) -> None:
