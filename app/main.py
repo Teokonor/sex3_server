@@ -7,17 +7,17 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from uuid import uuid4
 
-from fastapi import Depends, FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .auth import elo_delta, get_user_by_token
-from .auth_routes import router as auth_router
+from .auth_routes import auth_user, router as auth_router
 from .db import SessionLocal, get_db, run_migrations
 from .game import Game, GameError, other_side
 from .settings import normalize_settings, settings_error
 from .models import User
-from .replays import get_replay, list_replays, save_replay
+from .replays import collect_replay_stats, get_replay, list_replays, save_replay
 from .version import SERVER_VERSION, version_text, versions_compatible
 
 app = FastAPI(title="Sex3 Poker Dvor Server")
@@ -40,6 +40,7 @@ class ClientSession:
     queue_role: str | None = None
     private_code: str | None = None
     settings: dict = field(default_factory=dict)
+    connected: bool = True
 
 
 @dataclass
@@ -86,8 +87,7 @@ async def health() -> dict:
     }
 
 
-@app.get("/leaderboard")
-def leaderboard(db: Session = Depends(get_db)) -> dict:
+def _leaderboard_payload(db: Session) -> dict:
     users = db.scalars(
         select(User).order_by(User.rating.desc(), User.username.asc())
     ).all()
@@ -119,6 +119,65 @@ def leaderboard(db: Session = Depends(get_db)) -> dict:
     }
 
 
+@app.get("/leaderboard")
+def leaderboard(db: Session = Depends(get_db)) -> dict:
+    return _leaderboard_payload(db)
+
+
+@app.post("/leaderboard/recalculate")
+def leaderboard_recalculate(db: Session = Depends(get_db)) -> dict:
+    """Пересчитывает W/D/L по всем файлам повторов, не меняя Elo."""
+    stats, scanned = collect_replay_stats()
+    users = db.scalars(select(User)).all()
+    updated = 0
+    for user in users:
+        entry = stats.get(
+            user.username, {"wins": 0, "draws": 0, "losses": 0}
+        )
+        wins = int(entry["wins"])
+        draws = int(entry["draws"])
+        losses = int(entry["losses"])
+        if (
+            int(user.wins or 0),
+            int(user.draws or 0),
+            int(user.losses or 0),
+        ) != (wins, draws, losses):
+            user.wins = wins
+            user.draws = draws
+            user.losses = losses
+            updated += 1
+    db.commit()
+    payload = _leaderboard_payload(db)
+    payload["updated"] = updated
+    payload["replays"] = scanned
+    return payload
+
+
+@app.get("/auth/active_match")
+def auth_active_match(
+    authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> dict:
+    user = auth_user(db, authorization)
+    if user is None:
+        raise HTTPException(status_code=401, detail="Требуется авторизация.")
+    found = _find_active_room_for_user(user.id)
+    if found is None:
+        return {
+            "active": False,
+            "server_version": SERVER_VERSION,
+            "username": user.username,
+            "state": None,
+        }
+    room, session = found
+    return {
+        "active": True,
+        "server_version": SERVER_VERSION,
+        "username": user.username,
+        "state": room.game.state_for(session.side or "white"),
+    }
+
+
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket) -> None:
     token = websocket.query_params.get("token", "")
@@ -145,13 +204,52 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         await websocket.close(code=4402)
         return
 
-    session = ClientSession(
-        websocket=websocket,
-        nickname=username,
-        user_id=user_id,
-    )
-    sessions[id(websocket)] = session
+    old_websocket: WebSocket | None = None
+    was_connected = False
+    rebound = False
+    async with state_lock:
+        existing = _find_user_session_locked(user_id)
+        if existing is not None:
+            # Игрок вернулся в активный (или завершённый, но ещё не покинутый)
+            # матч: перепривязываем его сохранённую сессию к новому сокету.
+            session = existing
+            old_websocket = session.websocket
+            was_connected = session.connected
+            if old_websocket is not None and old_websocket is not websocket:
+                sessions.pop(id(old_websocket), None)
+            session.websocket = websocket
+            session.connected = True
+            session.nickname = username
+            sessions[id(websocket)] = session
+            rebound = True
+        else:
+            session = ClientSession(
+                websocket=websocket,
+                nickname=username,
+                user_id=user_id,
+            )
+            sessions[id(websocket)] = session
+    if (
+        rebound
+        and was_connected
+        and old_websocket is not None
+        and old_websocket is not websocket
+    ):
+        try:
+            await old_websocket.close(code=4000)
+        except Exception:
+            pass
     await _send(session, {"type": "hello", "server_version": SERVER_VERSION})
+    if rebound:
+        room = games.get(session.game_id or "")
+        if room is not None and session.side in room.sessions:
+            await _send(
+                session,
+                {
+                    "type": "reconnected",
+                    "state": room.game.state_for(session.side or "white"),
+                },
+            )
 
     try:
         while True:
@@ -189,6 +287,10 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 )
             elif message_type == "cancel_search":
                 await _handle_cancel_search(session)
+            elif message_type == "resume_match":
+                await _handle_resume_match(session)
+            elif message_type == "leave_match":
+                await _handle_leave_match(session)
             elif message_type == "resign":
                 await _handle_resign(session)
             elif message_type == "action":
@@ -211,7 +313,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         # Клиент мог отвалиться между кадрами — просто освобождаем его слот.
         pass
     finally:
-        await _handle_disconnect(session)
+        await _handle_disconnect(session, websocket)
 
 
 async def _handle_create_match(
@@ -228,34 +330,34 @@ async def _handle_create_match(
         await _send(session, {"type": "error", "message": error})
         return
 
-    opponent_to_notify: ClientSession | None = None
     match_pairs: list[tuple[ClientSession, str]] = []
     room_for_match: GameRoom | None = None
     should_wait = False
+    error_message = ""
 
     async with state_lock:
-        # Повторный поиск/создание во время матча = выйти из старого матча.
-        if session.game_id is not None:
-            opponent_to_notify = _detach_from_game_locked(session)
+        if session.game_id is not None and not _leave_finished_game_locked(session):
+            error_message = "Активный матч можно завершить только кнопкой «Сдаться»."
+        if not error_message:
+            _remove_from_queues_locked(session)
+            session.settings = normalized
 
-        _remove_from_queues_locked(session)
-        session.settings = normalized
+            finder = waiting_finders.pop(0) if waiting_finders else None
+            if finder is not None:
+                room_for_match = _create_match_locked(session, finder, session.settings)
+                match_pairs = [
+                    (session, session.side or "white"),
+                    (finder, finder.side or "black"),
+                ]
+            else:
+                session.queued = True
+                session.queue_role = "creator"
+                waiting_creators.append(session)
+                should_wait = True
 
-        finder = waiting_finders.pop(0) if waiting_finders else None
-        if finder is not None:
-            room_for_match = _create_match_locked(session, finder, session.settings)
-            match_pairs = [
-                (session, session.side or "white"),
-                (finder, finder.side or "black"),
-            ]
-        else:
-            session.queued = True
-            session.queue_role = "creator"
-            waiting_creators.append(session)
-            should_wait = True
-
-    if opponent_to_notify is not None:
-        await _send(opponent_to_notify, {"type": "opponent_left"})
+    if error_message:
+        await _send(session, {"type": "error", "message": error_message})
+        return
 
     if room_for_match is not None:
         for player, side in match_pairs:
@@ -286,26 +388,27 @@ async def _handle_create_private_match(
         await _send(session, {"type": "error", "message": error})
         return
 
-    opponent_to_notify: ClientSession | None = None
     code = ""
+    error_message = ""
     async with state_lock:
-        if session.game_id is not None:
-            opponent_to_notify = _detach_from_game_locked(session)
+        if session.game_id is not None and not _leave_finished_game_locked(session):
+            error_message = "Активный матч можно завершить только кнопкой «Сдаться»."
+        if not error_message:
+            _remove_from_queues_locked(session)
+            session.settings = normalized
+            code = _generate_private_code_locked()
+            waiting_private[code] = PrivateRoom(
+                code=code,
+                creator=session,
+                settings=normalized,
+            )
+            session.private_code = code
+            session.queued = True
+            session.queue_role = "private"
 
-        _remove_from_queues_locked(session)
-        session.settings = normalized
-        code = _generate_private_code_locked()
-        waiting_private[code] = PrivateRoom(
-            code=code,
-            creator=session,
-            settings=normalized,
-        )
-        session.private_code = code
-        session.queued = True
-        session.queue_role = "private"
-
-    if opponent_to_notify is not None:
-        await _send(opponent_to_notify, {"type": "opponent_left"})
+    if error_message:
+        await _send(session, {"type": "error", "message": error_message})
+        return
 
     await _send(session, {"type": "private_room_created", "code": code})
 
@@ -314,32 +417,33 @@ async def _handle_find_match(session: ClientSession, nickname: object = None) ->
     """Игрок ищет уже созданный и ожидающий матч."""
     if nickname is not None and not session.user_id:
         session.nickname = str(nickname)
-    opponent_to_notify: ClientSession | None = None
     match_pairs: list[tuple[ClientSession, str]] = []
     room_for_match: GameRoom | None = None
     should_wait = False
+    error_message = ""
 
     async with state_lock:
-        if session.game_id is not None:
-            opponent_to_notify = _detach_from_game_locked(session)
+        if session.game_id is not None and not _leave_finished_game_locked(session):
+            error_message = "Активный матч можно завершить только кнопкой «Сдаться»."
+        if not error_message:
+            _remove_from_queues_locked(session)
+            creator = waiting_creators[0] if waiting_creators else None
+            if creator is not None:
+                waiting_creators.pop(0)
+                room_for_match = _create_match_locked(creator, session, creator.settings)
+                match_pairs = [
+                    (creator, creator.side or "white"),
+                    (session, session.side or "black"),
+                ]
+            else:
+                session.queued = True
+                session.queue_role = "finder"
+                waiting_finders.append(session)
+                should_wait = True
 
-        _remove_from_queues_locked(session)
-        creator = waiting_creators[0] if waiting_creators else None
-        if creator is not None:
-            waiting_creators.pop(0)
-            room_for_match = _create_match_locked(creator, session, creator.settings)
-            match_pairs = [
-                (creator, creator.side or "white"),
-                (session, session.side or "black"),
-            ]
-        else:
-            session.queued = True
-            session.queue_role = "finder"
-            waiting_finders.append(session)
-            should_wait = True
-
-    if opponent_to_notify is not None:
-        await _send(opponent_to_notify, {"type": "opponent_left"})
+    if error_message:
+        await _send(session, {"type": "error", "message": error_message})
+        return
 
     if room_for_match is not None:
         for player, side in match_pairs:
@@ -368,47 +472,44 @@ async def _handle_join_private(
     if len(code) != 6 or not code.isdigit():
         code = ""
 
-    opponent_to_notify: ClientSession | None = None
     match_pairs: list[tuple[ClientSession, str]] = []
     room_for_match: GameRoom | None = None
     error_message = ""
 
     async with state_lock:
-        if session.game_id is not None:
-            opponent_to_notify = _detach_from_game_locked(session)
-        _remove_from_queues_locked(session)
+        if session.game_id is not None and not _leave_finished_game_locked(session):
+            error_message = "Активный матч можно завершить только кнопкой «Сдаться»."
+        if not error_message:
+            _remove_from_queues_locked(session)
 
-        private = waiting_private.get(code) if code else None
-        if private is not None:
-            if private.creator is session:
-                error_message = "Нельзя подключиться к собственной комнате."
+            private = waiting_private.get(code) if code else None
+            if private is not None:
+                if private.creator is session:
+                    error_message = "Нельзя подключиться к собственной комнате."
+                else:
+                    waiting_private.pop(code, None)
+                    creator = private.creator
+                    creator.private_code = None
+                    _remove_from_queues_locked(creator)
+                    room_for_match = _create_match_locked(
+                        creator,
+                        session,
+                        private.settings,
+                        private_code=code,
+                    )
+                    match_pairs = [
+                        (creator, creator.side or "white"),
+                        (session, session.side or "black"),
+                    ]
+            elif code and code in private_games:
+                room = games.get(private_games.get(code, ""))
+                if room is not None and not room.game.game_over:
+                    error_message = "в этой комнате уже идёт игра"
+                else:
+                    private_games.pop(code, None)
+                    error_message = "комнаты с таким номером не существует"
             else:
-                waiting_private.pop(code, None)
-                creator = private.creator
-                creator.private_code = None
-                _remove_from_queues_locked(creator)
-                room_for_match = _create_match_locked(
-                    creator,
-                    session,
-                    private.settings,
-                    private_code=code,
-                )
-                match_pairs = [
-                    (creator, creator.side or "white"),
-                    (session, session.side or "black"),
-                ]
-        elif code and code in private_games:
-            room = games.get(private_games.get(code, ""))
-            if room is not None and not room.game.game_over:
-                error_message = "в этой комнате уже идёт игра"
-            else:
-                private_games.pop(code, None)
                 error_message = "комнаты с таким номером не существует"
-        else:
-            error_message = "комнаты с таким номером не существует"
-
-    if opponent_to_notify is not None:
-        await _send(opponent_to_notify, {"type": "opponent_left"})
 
     if room_for_match is not None:
         for player, side in match_pairs:
@@ -426,14 +527,39 @@ async def _handle_join_private(
 
 
 async def _handle_cancel_search(session: ClientSession) -> None:
-    opponent_to_notify: ClientSession | None = None
+    error_message = ""
     async with state_lock:
-        _remove_from_queues_locked(session)
-        if session.game_id is not None:
-            opponent_to_notify = _detach_from_game_locked(session)
+        if session.game_id is not None and not _leave_finished_game_locked(session):
+            error_message = "Активный матч можно завершить только кнопкой «Сдаться»."
+        else:
+            _remove_from_queues_locked(session)
+    if error_message:
+        await _send(session, {"type": "error", "message": error_message})
 
-    if opponent_to_notify is not None:
-        await _send(opponent_to_notify, {"type": "opponent_left"})
+
+async def _handle_resume_match(session: ClientSession) -> None:
+    async with state_lock:
+        room = games.get(session.game_id or "")
+        valid = (
+            room is not None
+            and session.side is not None
+            and room.sessions.get(session.side) is session
+        )
+        state = room.game.state_for(session.side or "white") if valid else None
+    if state is None:
+        await _send(session, {"type": "error", "message": "Активный матч не найден."})
+        return
+    await _send(session, {"type": "reconnected", "state": state})
+
+
+async def _handle_leave_match(session: ClientSession) -> None:
+    async with state_lock:
+        if session.game_id is not None and not _leave_finished_game_locked(session):
+            error_message = "Активный матч можно завершить только кнопкой «Сдаться»."
+        else:
+            error_message = ""
+    if error_message:
+        await _send(session, {"type": "error", "message": error_message})
 
 
 async def _handle_action(session: ClientSession, message: dict) -> None:
@@ -452,15 +578,17 @@ async def _handle_resign(session: ClientSession) -> None:
             await _send(session, {"type": "error", "message": "Матч не найден."})
             return
 
+        side = session.side
         try:
-            room.game.resign(session.side)
+            room.game.resign(side)
         except GameError as error:
             await _send(session, {"type": "error", "message": str(error)})
             return
 
-        _record_room_action(room, session.side, "resign", {"type": "action", "action": "resign"})
+        _record_room_action(room, side, "resign", {"type": "action", "action": "resign"})
+        rating = room.game.ratings.get(side)
 
-        opponent_side = other_side(session.side)
+        opponent_side = other_side(side)
         opponent_session = room.sessions.get(opponent_side)
         opponent_state = (
             room.game.state_for(opponent_side)
@@ -468,19 +596,22 @@ async def _handle_resign(session: ClientSession) -> None:
             else None
         )
 
-        # Завершённый матч больше не нужен: игрок вышел, соперник может искать новый.
+        # Сдавшийся игрок покидает матч. Соперник остаётся привязан к комнате
+        # (в том числе если он сейчас без соединения), чтобы после переподключения
+        # сразу получить финальный экран с результатом.
         _release_private_code_locked(room)
-        games.pop(room.room_id, None)
-        for player in room.sessions.values():
-            player.game_id = None
-            player.side = None
+        room.sessions.pop(side, None)
+        session.game_id = None
+        session.side = None
+        if not room.sessions:
+            games.pop(room.room_id, None)
 
         if opponent_session is not None and opponent_state is not None:
             await _send(
                 opponent_session,
                 {"type": "state", "state": opponent_state},
             )
-        await _send(session, {"type": "resigned", "rating": room.game.ratings.get(session.side)})
+        await _send(session, {"type": "resigned", "rating": rating})
 
 
 async def _handle_action_locked(session: ClientSession, message: dict) -> None:
@@ -552,8 +683,6 @@ async def _handle_action_locked(session: ClientSession, message: dict) -> None:
             room.game.rotate(session.side, step)
         elif action == "collect":
             room.game.collect(session.side)
-        elif action == "skip":
-            room.game.skip(session.side)
         else:
             raise GameError("Неизвестное действие.")
     except (GameError, ValueError, TypeError) as error:
@@ -571,17 +700,23 @@ async def _handle_action_locked(session: ClientSession, message: dict) -> None:
         await _send(player, {"type": "state", "state": payloads[side]})
 
 
-async def _handle_disconnect(session: ClientSession) -> None:
-    opponent_to_notify: ClientSession | None = None
+async def _handle_disconnect(session: ClientSession, websocket: WebSocket) -> None:
+    if session.websocket is not websocket:
+        # Сессия уже перепривязана к новому сокету — старый disconnect игнорируем.
+        sessions.pop(id(websocket), None)
+        return
+    sessions.pop(id(websocket), None)
     async with state_lock:
         _remove_from_queues_locked(session)
         if session.game_id is not None:
-            opponent_to_notify = _detach_from_game_locked(session)
-
-    if opponent_to_notify is not None:
-        await _send(opponent_to_notify, {"type": "opponent_left"})
-
-    sessions.pop(id(session.websocket), None)
+            room = games.get(session.game_id)
+            if room is not None and session.side in room.sessions:
+                # Потеря связи не завершает матч и не уведомляет соперника:
+                # сессия остаётся в комнате, таймер продолжает идти.
+                session.connected = False
+                return
+            session.game_id = None
+            session.side = None
 
 
 def _create_match_locked(
@@ -822,21 +957,49 @@ async def _room_timer_loop(room: GameRoom) -> None:
         return
 
 
-def _detach_from_game_locked(session: ClientSession) -> ClientSession | None:
-    room = games.pop(session.game_id or "", None)
-    opponent_session: ClientSession | None = None
+def _leave_finished_game_locked(session: ClientSession) -> bool:
+    """Отсоединяет игрока от завершённого матча.
 
-    if room is not None:
-        _release_private_code_locked(room)
-        for side, player in room.sessions.items():
-            player.game_id = None
-            player.side = None
-            if player is not session and not room.game.game_over:
-                opponent_session = player
-
+    Возвращает False, если игрок ещё в активном матче: выйти из него можно
+    только кнопкой «Сдаться».
+    """
+    if session.game_id is None:
+        return True
+    room = games.get(session.game_id)
+    if room is None:
+        session.game_id = None
+        session.side = None
+        return True
+    if not room.game.game_over:
+        return False
+    side = session.side
+    if side is not None:
+        room.sessions.pop(side, None)
     session.game_id = None
     session.side = None
-    return opponent_session
+    if not room.sessions:
+        games.pop(room.room_id, None)
+    return True
+
+
+def _find_user_session_locked(user_id: str) -> ClientSession | None:
+    if not user_id:
+        return None
+    for room in games.values():
+        for player in room.sessions.values():
+            if player.user_id == user_id:
+                return player
+    return None
+
+
+def _find_active_room_for_user(user_id: str) -> tuple[GameRoom, ClientSession] | None:
+    session = _find_user_session_locked(user_id)
+    if session is None or session.game_id is None:
+        return None
+    room = games.get(session.game_id)
+    if room is None or session.side not in room.sessions:
+        return None
+    return room, session
 
 
 async def _send(session: ClientSession, payload: dict) -> None:

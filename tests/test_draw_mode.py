@@ -28,7 +28,7 @@ def draw_game(count: int = 4) -> Game:
 def test_draw_settings_defaults_and_normalization() -> None:
     defaults = normalize_settings({})
     assert defaults["hand_mode"] == "holdem"
-    assert defaults["draw_choice_count"] == 4
+    assert defaults["draw_choice_count"] == 6
 
     draw = normalize_settings({"hand_mode": "draw", "draw_choice_count": 6})
     assert draw["hand_mode"] == "draw"
@@ -36,7 +36,7 @@ def test_draw_settings_defaults_and_normalization() -> None:
 
     invalid = normalize_settings({"hand_mode": "bad", "draw_choice_count": 99})
     assert invalid["hand_mode"] == "holdem"
-    assert invalid["draw_choice_count"] == 4
+    assert invalid["draw_choice_count"] == 6
 
 
 def test_holdem_keeps_old_deal_and_play_phase() -> None:

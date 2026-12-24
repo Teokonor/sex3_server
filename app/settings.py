@@ -30,14 +30,14 @@ DEFAULT_SETTINGS = {
     "lunar_cards_mode": "deck",
     "lunar_energy": 4,
     "hand_mode": "holdem",
-    "draw_choice_count": 4,
+    "draw_choice_count": 6,
 }
 REFILL_MODES = ("immediate", "after_three")
 DAMAGE_MODES = ("move", "action", "both")
 TAROT_SPAWN_MODES = ("count", "per_cell")
 LUNAR_CARD_MODES = ("deck", "hand")
 HAND_MODES = ("holdem", "draw")
-DRAW_CHOICE_COUNTS = (3, 4, 5, 6)
+DRAW_CHOICE_COUNTS = (3, 4, 5, 6, 7, 8)
 HP_MIN = 1
 HP_MAX_CHOICE = 10
 COMMUNITY_SLOTS_OPTIONS = (5, 6, 7)
@@ -211,7 +211,11 @@ def normalize_settings(raw: object) -> dict:
 
 def settings_error(settings: dict) -> str:
     board_size = int(settings["board_size"])
-    required = board_size * board_size + 8
+    if settings.get("hand_mode", "holdem") == "draw":
+        # На поле n×n - 4 стартовые клетки, плюс по draw_choice_count карт каждому.
+        required = board_size * board_size - 4 + 2 * int(settings["draw_choice_count"])
+    else:
+        required = board_size * board_size + 8
     available = 52
     if settings.get("lunar_cards_mode", "deck") == "deck":
         available += int(settings["eliminate_count"]) + int(settings["protect_count"])

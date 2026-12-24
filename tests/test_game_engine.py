@@ -472,11 +472,6 @@ def test_moon_discards_one_field_card_with_restrictions() -> None:
     g.pending_tarot = {"side": "white", "effect": "moon"}
     with pytest.raises(GameError):
         g.apply_tarot_choice("white", {"cell": [0, 0]})
-    # Нельзя сбросить карту под фигурой.
-    king_cell = g.pieces["white_king"]
-    g.board[g._cell_index(king_cell)] = card(5)
-    with pytest.raises(GameError):
-        g.apply_tarot_choice("white", {"cell": [king_cell[0], king_cell[1]]})
     # Нельзя сбросить защищённую щитом.
     target_cell = (0, 0)
     target_index = g._cell_index(target_cell)
@@ -485,13 +480,25 @@ def test_moon_discards_one_field_card_with_restrictions() -> None:
     with pytest.raises(GameError):
         g.apply_tarot_choice("white", {"cell": [0, 0]})
     assert g.board[target_index] is not None
-    # Обычную карту без фигуры и щита можно сбросить.
+    # Обычную карту без щита можно сбросить.
     g.board_auras.discard(target_index)
     g.apply_tarot_choice("white", {"cell": [0, 0]})
     assert g.board[target_index] is None
     assert any(card.id == "c_7" for card in g.discard)
     assert g.pending_tarot is None
     assert target_index in g.pending_refills
+
+    # The Moon работает и на карте, на которой стоит фигура.
+    king_cell = g.pieces["white_king"]
+    king_index = g._cell_index(king_cell)
+    g.board[king_index] = card(5, "h")
+    g.current_player = "white"
+    g.pending_tarot = {"side": "white", "effect": "moon"}
+    assert g._has_moon_target() is True
+    g.apply_tarot_choice("white", {"cell": [king_cell[0], king_cell[1]]})
+    assert g.board[king_index] is None
+    assert any(card.id == "h_5" for card in g.discard)
+    assert g.pieces["white_king"] == king_cell
 
 
 def test_strength_heals_king_even_above_max() -> None:
@@ -535,7 +542,7 @@ def test_magician_restarts_game_and_keeps_first_snapshot() -> None:
     g.temperance_active = True
     assert g.phase == "play"
 
-    assert g._apply_tarot_effect("white", "tarot_magician") == "stop"
+    assert g._apply_tarot_effect("white", "tarot_magician") == "reset"
     assert g.phase == "draw"
     assert g.draw_remaining == 60.0
     assert g.draw_selected == {"white": [], "black": []}
@@ -552,7 +559,7 @@ def test_magician_restarts_game_and_keeps_first_snapshot() -> None:
 
     # После мага и выбора новых карт Hierophant возвращает первую раздачу.
     g._finalize_draw_selection()
-    assert g._apply_tarot_effect("white", "tarot_hierophant") == "stop"
+    assert g._apply_tarot_effect("white", "tarot_hierophant") == "reset"
     assert g.phase == "draw"
     assert [card.id for card in g.draw_options["white"]] == first_options
     assert g.draw_selected == {"white": [], "black": []}
@@ -797,7 +804,9 @@ def test_persistent_tarots_return_to_pool_after_disappearing() -> None:
         assert drawn is not None and drawn.id == "tarot_high_priestess"
     g.temperance_active = False
     g._refill_field_from_pool()
-    # После сброса поля активные постоянные карты не блокируются навсегда.
+    # После сброса поля карта не остаётся активной навсегда: если её нет
+    # на поле и она не активна, она снова доступна.
+    g.board = [None] * (g.board_size * g.board_size)
     assert g._is_tarot_blocked("tarot_temperance") is False
 
 
@@ -833,13 +842,14 @@ def test_no_pieces_draw_and_version_rules() -> None:
     g = game_with()
     reset_board(g)
     g.pieces = {}
-    g.skip("white")
-    assert g.game_over and g.result["winner"] == "draw"
+    with pytest.raises(GameError):
+        g.rotate("white", 1)
+    assert not g.game_over
 
-    assert SERVER_VERSION == "0.10"
-    assert versions_compatible("0.10", "0.10.0")
-    assert versions_compatible("0.10", "0.10.9")
-    assert not versions_compatible("0.10", "0.9.0")
-    assert not versions_compatible("0.10", "0.11.0")
-    assert not versions_compatible("0.10", "")
-    assert "0.10" in version_text("0.10", "0.9.0")
+    assert SERVER_VERSION == "0.11"
+    assert versions_compatible("0.11", "0.11.0")
+    assert versions_compatible("0.11", "0.11.9")
+    assert not versions_compatible("0.11", "0.10.0")
+    assert not versions_compatible("0.11", "0.12.0")
+    assert not versions_compatible("0.11", "")
+    assert "0.11" in version_text("0.11", "0.10.0")

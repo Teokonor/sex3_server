@@ -72,7 +72,7 @@ def describe_settings(settings: dict) -> str:
         f"Карт защиты: {int(settings.get('protect_count', 8))}.",
         (
             "Карты в руке: дро, "
-            f"{int(settings.get('draw_choice_count', 4))} карт на выбор, затем 2 в руку."
+            f"{int(settings.get('draw_choice_count', 6))} карт на выбор, затем 2 в руку."
             if settings.get("hand_mode") == "draw"
             else "Карты в руке: холдем, по 2 карты сразу."
         ),
@@ -158,6 +158,47 @@ def get_replay(replay_id: str) -> dict | None:
     except (OSError, json.JSONDecodeError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def collect_replay_stats() -> tuple[dict[str, dict[str, int]], int]:
+    """Пересчитывает W/D/L игроков по всем файлам повторов.
+
+    Возвращает статистику по именам игроков и количество обработанных
+    файлов повторов. Elo здесь не затрагивается.
+    """
+    stats: dict[str, dict[str, int]] = {}
+    scanned = 0
+    if not REPLAY_DIR.exists():
+        return stats, scanned
+    for path in sorted(REPLAY_DIR.glob("*/*/*/*.json")):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        result = payload.get("result")
+        if not isinstance(result, dict):
+            continue
+        winner = str(result.get("winner", ""))
+        if winner not in ("white", "black", "draw"):
+            continue
+        scanned += 1
+        white = str(payload.get("white", "")).strip()
+        black = str(payload.get("black", "")).strip()
+        for side, name in (("white", white), ("black", black)):
+            if not name:
+                continue
+            bucket = stats.setdefault(
+                name, {"wins": 0, "draws": 0, "losses": 0}
+            )
+            if winner == "draw":
+                bucket["draws"] += 1
+            elif winner == side:
+                bucket["wins"] += 1
+            else:
+                bucket["losses"] += 1
+    return stats, scanned
 
 
 def save_replay(

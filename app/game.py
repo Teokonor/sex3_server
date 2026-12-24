@@ -74,6 +74,7 @@ class Game:
         self.community_slots = int(self.settings["community_slots"])
         self.refill_delay = int(self.settings["refill_delay"])
         self.pending_refills: dict[int, int] = {}
+        self.move_log: list[dict] = []
         self.fool_active = False
         self.justice_active = False
         self.hermit_active = False
@@ -145,35 +146,7 @@ class Game:
             for index in range(self.board_size * self.board_size)
             if (index % self.board_size, index // self.board_size) not in starting_cells
         ]
-
-        random.shuffle(available_cells)
-        if self.tarot_enabled:
-            if self.tarot_spawn_mode == "per_cell":
-                chance = self.tarot_cell_probability / 100.0
-                for cell in available_cells:
-                    if random.random() < chance:
-                        card = self._draw_tarot_card(allow_hierophant=allow_hierophant)
-                        if card is not None:
-                            self.board[self._cell_index(cell)] = card
-            else:
-                for cell in available_cells:
-                    current_tarot = self._tarot_on_board()
-                    chance = self._tarot_spawn_chance(
-                        current_tarot, self.tarot_probabilities
-                    )
-                    if random.random() >= chance:
-                        break
-                    card = self._draw_tarot_card(allow_hierophant=allow_hierophant)
-                    if card is None:
-                        break
-                    self.board[self._cell_index(cell)] = card
-
-        for cell in available_cells:
-            index = self._cell_index(cell)
-            if self.board[index] is None:
-                card = self._draw_main_card()
-                if card is not None:
-                    self.board[index] = card
+        self._fill_board_cells(available_cells, allow_hierophant=allow_hierophant)
 
         self.community: list[Card | None] = [None] * self.community_slots
         self.community_auras: set[int] = set()
@@ -223,6 +196,7 @@ class Game:
             "justice_active": self.justice_active,
             "hermit_active": self.hermit_active,
             "active_tarots": list(self.active_tarots),
+            "move_log": [dict(entry) for entry in self.move_log],
             "walls": set(self.walls),
             "empress": (
                 {
@@ -269,6 +243,7 @@ class Game:
         self.justice_active = snapshot["justice_active"]
         self.hermit_active = snapshot["hermit_active"]
         self.active_tarots = list(snapshot.get("active_tarots", []))
+        self.move_log = [dict(entry) for entry in snapshot.get("move_log", [])]
         self.walls = set(snapshot["walls"])
         self.nicknames = dict(snapshot["nicknames"])
         self.clock_remaining = dict(snapshot["clock_remaining"])
@@ -340,6 +315,13 @@ class Game:
             "current_player": self.current_player,
             "deck_count": len(self.deck),
             "discard_count": len(self.discard),
+            "deck_cards": [
+                card.to_dict() for card in self.deck if card.kind != "tarot"
+            ],
+            "discard_cards": [
+                card.to_dict() for card in self.discard if card.kind != "tarot"
+            ],
+            "move_log": [dict(entry) for entry in self.move_log],
             "board_size": self.board_size,
             "cannon_range": self.cannon_range,
             "game_over": self.game_over,
@@ -531,6 +513,12 @@ class Game:
         self.pieces[piece_id] = target
         self._schedule_refill_for_vacated_cell(origin)
 
+        self._append_move_log(
+            side,
+            "castle" if piece_id.endswith("_castle") else "king",
+            "move",
+            f"{self._cell_name(origin)}-{self._cell_name(target)}",
+        )
         if takes_damage:
             self._apply_damage(side, piece_id)
         self._advance_turn()
@@ -553,6 +541,7 @@ class Game:
         self.castle_directions[castle_id] = CASTLE_DIRECTION_ORDER[
             (index + step) % len(CASTLE_DIRECTION_ORDER)
         ]
+        self._append_move_log(side, "castle", "rotate", "")
         self._advance_turn()
 
     def collect(self, side: str) -> None:
@@ -567,13 +556,17 @@ class Game:
             raise GameError("Под фигурой нет карты.")
 
         if card.kind == "tarot":
-            # Таро применяется сразу или запрашивает цель у игрока.
+            # Сначала полностью применяется эффект таро, и только потом
+            # наносится урон за действие на защищённой клетке.
             self.board[board_index] = None
             self.board_auras.discard(board_index)
-            self._damage_for_card_action(side, king_cell)
+            self._append_move_log(side, "king", "up", "")
             outcome = self._apply_tarot_effect(side, card.id)
             if outcome == "advance":
+                self._damage_for_card_action(side, king_cell)
                 self._advance_turn()
+            elif outcome == "wait" and self.pending_tarot is not None:
+                self.pending_tarot["damage_cell"] = [king_cell[0], king_cell[1]]
             return
 
         if card.kind != "card":
@@ -590,6 +583,7 @@ class Game:
         self.board[board_index] = None
         self.board_auras.discard(board_index)
         self.community_auras.discard(slot_index)
+        self._append_move_log(side, "king", "up", "")
         self._maybe_refill_after_three()
         self._damage_for_card_action(side, king_cell)
         self._advance_turn()
@@ -626,7 +620,7 @@ class Game:
             return "stop"
         if effect == "hierophant":
             self._restore_initial_state()
-            return "stop"
+            return "reset"
         if effect == "lovers":
             self.hands["white"], self.hands["black"] = self.hands["black"], self.hands["white"]
             return "advance"
@@ -639,8 +633,17 @@ class Game:
             self._remember_active_tarot(tarot_id)
             return "advance"
         if effect == "magician":
+            # Маг заново раздаёт поле, руки и сбрасывает стол, но сохраняет
+            # текущие значения основного таймера (в дро таймер выбора снова 60 с).
+            saved_remaining = dict(self.clock_remaining)
+            saved_move_counts = dict(self.clock_move_counts)
             self._setup_new_game(allow_hierophant=True)
-            return "stop"
+            self.clock_remaining = saved_remaining
+            self.clock_move_counts = saved_move_counts
+            self.clock_last_tick = time.monotonic()
+            if self.phase == "draw":
+                self.draw_remaining = 60.0
+            return "reset"
         if effect == "death":
             opponent = other_side(side)
             self._apply_damage(opponent, f"{opponent}_king")
@@ -679,7 +682,10 @@ class Game:
             if effect == "devil" and all(card is not None for card in self.community):
                 return "advance"
             if effect == "wheel" and not any(
-                card is not None and card.kind == "card" for card in self.board
+                card is not None
+                and card.kind == "card"
+                and index not in self.board_auras
+                for index, card in enumerate(self.board)
             ):
                 return "advance"
             self.pending_tarot = {"side": side, "effect": effect, "tarot_id": tarot_id}
@@ -692,15 +698,14 @@ class Game:
             for index, card in enumerate(self.community)
         )
 
-    def _has_moon_target(self) -> bool:
-        occupied = set(self.pieces.values())
-        for index, card in enumerate(self.board):
-            if card is None or index in self.board_auras:
-                continue
-            cell = (index % self.board_size, index // self.board_size)
-            if cell not in occupied:
-                return True
-        return False
+    def _has_moon_target(self, exclude_index: int | None = None) -> bool:
+        # The Moon работает и на картах, на которых стоят фигуры.
+        return any(
+            card is not None
+            and index != exclude_index
+            and index not in self.board_auras
+            for index, card in enumerate(self.board)
+        )
 
     def _has_sun_target(self) -> bool:
         return self._has_community_card_target()
@@ -711,12 +716,14 @@ class Game:
             for tarot_id in PERSISTENT_TAROT_IDS
         )
 
-    def tarot_playable_for_side(self, tarot_id: str, side: str) -> bool:
+    def tarot_playable_for_side(
+        self, tarot_id: str, side: str, exclude_index: int | None = None
+    ) -> bool:
         effect = tarot_id.removeprefix("tarot_")
         if effect in ("sun", "star"):
             return self._has_community_card_target()
         if effect == "moon":
-            return self._has_moon_target()
+            return self._has_moon_target(exclude_index=exclude_index)
         if effect == "death":
             return self.has_pieces(other_side(side))
         if effect == "judgement":
@@ -755,12 +762,14 @@ class Game:
                 raise GameError("Некорректная карта в руке.")
             cell = self._payload_cell(payload)
             index = self._cell_index(cell)
-            board_card = self.board[index]
-            if board_card is None or board_card.kind != "card":
+            board_cell = self.board[index]
+            if board_cell is None or board_cell.kind != "card":
                 raise GameError("На выбранной клетке нет обычной карты.")
+            if index in self.board_auras:
+                raise GameError("Нельзя обменять защищённую карту.")
             self.board[index] = hand[hand_index]
             self.board_auras.discard(index)
-            hand[hand_index] = board_card
+            hand[hand_index] = board_cell
         elif effect == "star":
             try:
                 delta = int(payload.get("delta", 1))
@@ -786,8 +795,6 @@ class Game:
             card = self.board[index]
             if card is None:
                 raise GameError("На выбранной клетке нет карты.")
-            if self._is_occupied(cell):
-                raise GameError("Нельзя сбросить карту, на которой стоит фигура.")
             if index in self.board_auras:
                 raise GameError("Нельзя сбросить защищённую карту.")
             self.discard.append(card)
@@ -870,6 +877,11 @@ class Game:
             raise GameError("Неизвестный эффект таро.")
 
         self.pending_tarot = None
+        damage_cell = pending.get("damage_cell")
+        if damage_cell is not None:
+            self._damage_for_card_action(
+                side, (int(damage_cell[0]), int(damage_cell[1]))
+            )
         self._advance_turn()
 
     def tic_tac_toe(self, side: str, cell: int) -> None:
@@ -945,6 +957,46 @@ class Game:
             "card",
         )
 
+    def _fill_board_cells(
+        self,
+        cells: list[tuple[int, int]],
+        allow_hierophant: bool = True,
+    ) -> None:
+        """Заполняет указанные клетки таро и обычными картами.
+
+        Используется как при стартовой раздаче, так и при The High Priestess
+        и The Magician: таро спавнятся по тем же вероятностям и правилам.
+        """
+        cells = list(cells)
+        random.shuffle(cells)
+        if self.tarot_enabled:
+            if self.tarot_spawn_mode == "per_cell":
+                chance = self.tarot_cell_probability / 100.0
+                for cell in cells:
+                    if random.random() < chance:
+                        card = self._draw_tarot_card(allow_hierophant=allow_hierophant)
+                        if card is not None:
+                            self.board[self._cell_index(cell)] = card
+            else:
+                for cell in cells:
+                    current_tarot = self._tarot_on_board()
+                    chance = self._tarot_spawn_chance(
+                        current_tarot, self.tarot_probabilities
+                    )
+                    if random.random() >= chance:
+                        break
+                    card = self._draw_tarot_card(allow_hierophant=allow_hierophant)
+                    if card is None:
+                        break
+                    self.board[self._cell_index(cell)] = card
+
+        for cell in cells:
+            index = self._cell_index(cell)
+            if self.board[index] is None:
+                card = self._draw_main_card()
+                if card is not None:
+                    self.board[index] = card
+
     def _refill_field_from_pool(self) -> None:
         self.pending_refills.clear()
         self.board_auras.clear()
@@ -955,14 +1007,28 @@ class Game:
                 self.board[index] = None
 
         occupied = set(self.pieces.values())
-        for index in range(self.board_size * self.board_size):
-            cell = (index % self.board_size, index // self.board_size)
-            if cell in occupied:
-                continue
-            card = self._draw_main_card()
-            if card is None:
-                break
-            self.board[index] = card
+        free_cells = [
+            (index % self.board_size, index // self.board_size)
+            for index in range(self.board_size * self.board_size)
+            if (index % self.board_size, index // self.board_size) not in occupied
+        ]
+        # The High Priestess заполняет поле так же, как стартовая раздача:
+        # с таро по вероятностям старта (tarot_probabilities).
+        self._fill_board_cells(free_cells, allow_hierophant=True)
+
+    def _cell_name(self, cell: tuple[int, int]) -> str:
+        x, y = cell
+        return f"{chr(65 + x)}{self.board_size - y}"
+
+    def _append_move_log(
+        self, side: str, piece: str, kind: str, text: str
+    ) -> None:
+        self.move_log.append({
+            "side": side,
+            "piece": piece,
+            "kind": kind,
+            "text": text,
+        })
 
     def _force_finish(self, winner: str, reason: str, note: str) -> None:
         self._finish_game()
@@ -1075,6 +1141,7 @@ class Game:
             self.board[source_index] = None
             self.board_auras.discard(source_index)
 
+        self._append_move_log(side, "king", "up", "")
         self._damage_for_card_action(side, king_cell)
         self._advance_turn()
 
@@ -1105,19 +1172,6 @@ class Game:
             self.pending_refills.pop(index, None)
             if self.settings["refill_mode"] == "immediate":
                 self.pending_refills[index] = self.refill_delay
-
-    def skip(self, side: str) -> None:
-        self._ensure_turn(side)
-        if self.has_any_action(side):
-            raise GameError("У вас есть доступные ходы.")
-
-        opponent = other_side(side)
-        if not self.has_any_action(opponent):
-            self._finish_stalemate_draw(side, opponent)
-            return
-        self._tick_pending_refills()
-        self._award_clock(side)
-        self.current_player = opponent
 
     def _maybe_refill_after_three(self) -> None:
         if self.settings["refill_mode"] != "after_three":
@@ -1381,10 +1435,19 @@ class Game:
             return
 
         next_player = other_side(self.current_player)
-        if not self.has_any_action(next_player) and not self.has_any_action(self.current_player):
-            self._finish_stalemate_draw(self.current_player, next_player)
-            return
         if not self.has_pieces(next_player):
+            # Если у соперника не осталось фигур, пат не объявляется:
+            # оставшийся игрок продолжает ходить сам и завершает партию.
+            if not self.has_pieces(self.current_player):
+                self._finish_stalemate_draw(self.current_player, next_player)
+                return
+            if not self.has_any_action(self.current_player):
+                self._finish_pat_draw()
+            return
+        if not self.has_any_action(next_player):
+            # У игрока есть фигура (король), но нет ни одного доступного
+            # действия — это пат, ничья.
+            self._finish_pat_draw()
             return
 
         self.current_player = next_player
@@ -1456,6 +1519,12 @@ class Game:
             note = "Ничья: ни один из игроков не может сделать ход."
             reason = "no_moves"
         self._force_draw(reason, note)
+
+    def _finish_pat_draw(self) -> None:
+        self._force_draw(
+            "stalemate",
+            "Ничья: пат — у игрока есть фигура, но нет доступных ходов.",
+        )
 
     def _force_draw(self, reason: str, note: str) -> None:
         self._finish_game()
@@ -1585,7 +1654,9 @@ class Game:
         if card is None:
             return False
         if card.kind == "tarot":
-            return self.tarot_playable_for_side(card.id, side)
+            return self.tarot_playable_for_side(
+                card.id, side, exclude_index=self._cell_index(king_cell)
+            )
         if self.all_slots_filled():
             return False
         return any(slot is None for slot in self.community)
